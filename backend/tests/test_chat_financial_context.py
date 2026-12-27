@@ -392,3 +392,76 @@ def test_unrelated_or_unreconciled_receipts_cannot_supply_food_amounts(database,
             result = budget_planner.run(user.id, "How much have I spent on foods recently?", db)
             assert "1,029.00" not in result.reply
             assert "9,000.00" not in result.reply
+
+
+@pytest.mark.parametrize("question", [
+    "How much should I save each month if my income varies?",
+    "Compare two budgeting methods for a freelancer.",
+    "How can I balance my rent and savings goals?",
+])
+def test_coaching_reaches_model_with_latest_context(database, monkeypatch, question):
+    calls = []
+
+    def generate(prompt, **kwargs):
+        calls.append((prompt, kwargs))
+        return "[AGENT: BUDGET]\nUse your lowest typical income month to plan your essential bills."
+
+    monkeypatch.setattr(settings, "finmate_use_llm", True)
+    monkeypatch.setattr(budget_planner, "llm_available", lambda: True)
+    monkeypatch.setattr(budget_planner, "generate", generate)
+    history = "[User onboarding profile]\nMonthly income: 40000 INR\n\n[Recent conversation]\n"
+    history += "x" * 2400 + "\nUser: My rent is fixed.\n\n[Retrieved memory]\nUnrelated old summary"
+    with database() as db:
+        answer = budget_planner.run(uuid4(), question, db, rag_context=history)
+    assert answer.metadata["source"] == "llm_with_db_context"
+    prompt, options = calls[0]
+    assert ("My rent is fixed" in prompt) == ("rent" in question)
+    assert ("40000 INR" in prompt) == ("varies" not in question)
+    assert "Unrelated old summary" not in prompt
+    assert prompt.endswith(question) and options["current_request"] == question
+
+
+def test_multicurrency_coaching_stays_on_topic_and_keeps_figures_separate(database, ledger, monkeypatch):
+    prompts = []
+    monkeypatch.setattr(settings, "finmate_use_llm", True)
+    monkeypatch.setattr(budget_planner, "llm_available", lambda: True)
+
+    def generate(prompt, **kwargs):
+        prompts.append(prompt)
+        return "[AGENT: BUDGET]\nPlan one takeout night ahead and compare delivery fees with pickup."
+
+    monkeypatch.setattr(budget_planner, "generate", generate)
+    with database() as db:
+        answer = budget_planner.run(ledger, "How can I cut food delivery costs without giving up takeout?", db)
+        assert "takeout night" in answer.reply
+        assert "Total recorded expenses in INR: 100.00" in prompts[0]
+        assert "Total recorded expenses in USD: 100.00" in prompts[0]
+        summary = budget_planner.run(ledger, "Summarize my spending by category this month.", db)
+        assert "Food: 90.00 INR" in summary.reply
+        assert "Data completeness" not in summary.reply
+        assert "Duplicate-risk summary" not in summary.reply
+        assert len(prompts) == 1
+
+
+@pytest.mark.parametrize("malformed", [
+    '[AGENT: BUDGET]\n{"intent":"budget_plan","steps":[]}',
+    '[AGENT: INVOICE]\nHere is your invoice.',
+    '',
+])
+def test_incomplete_model_answers_have_a_relevant_fallback(database, monkeypatch, malformed):
+    monkeypatch.setattr(settings, "finmate_use_llm", True)
+    monkeypatch.setattr(budget_planner, "llm_available", lambda: True)
+    monkeypatch.setattr(budget_planner, "generate", lambda *args, **kwargs: malformed)
+    with database() as db:
+        answer = budget_planner.run(uuid4(), "How can I cut my food delivery expenses?", db)
+    assert answer.metadata["source"] == "db_aggregate_fallback"
+    assert "delivery" in answer.reply
+    assert "invoice" not in answer.reply
+    assert "50/30/20" not in answer.reply
+
+
+def test_new_question_drops_unrelated_history_but_followup_retains_it():
+    history = "[Recent conversation]\nUser: My delivery costs increased by 100%\nAssistant (budget_planner): Compare fees."
+    assert "delivery" not in budget_planner._coaching_context("How much should I save if my income varies?", history)
+    assert "delivery" in budget_planner._coaching_context("What can I do about that?", history)
+    assert "delivery" in budget_planner._coaching_context("How can I cut delivery costs?", history)

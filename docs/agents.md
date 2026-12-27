@@ -65,6 +65,10 @@ Typical workflow:
 
 General budget coaching can use the configured local model even for a new account. This requires `FINMATE_USE_LLM=true` and a loadable base model and adapter. The prompt states when expenses are missing. Arithmetic, ledger lookups and spending reports use recorded or explicitly supplied figures. A missing history does not establish a zero balance.
 
+Coaching prompts keep the current question last. FinMate includes relevant prior user statements and keeps the latest exchange for a direct follow-up. Variable-income questions do not assume that an older saved salary is guaranteed. A percentage change or a past statement about hardship cannot activate the cash-emergency response on its own.
+
+A short category summary shows totals by currency and any actual duplicate warnings. Ask for a transaction audit to include record counts, data coverage and duplicate-risk details. A user asking how to save with irregular income can receive coaching even without a transaction history. The Budget Planner falls back to guidance for that situation when the model only returns tool instructions or misses the income constraint.
+
 For a category-total question with no matching expenses in the last 30 days, the agent reports the missing records and the reporting window. It must not replace the requested lookup with an unrelated income-based budget split. The transaction database remains the source of truth.
 
 For category and month-over-month spending reports, an empty transaction set is reported as insufficient recorded data; it is not converted into a 50/30/20 budget recommendation. The 50/30/20 split is reserved for explicit budget-planning requests.
