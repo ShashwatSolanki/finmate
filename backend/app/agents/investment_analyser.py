@@ -839,6 +839,7 @@ def run(
         try:
             model_reply = generate(
                 enriched,
+                current_request=request,
                 system_extra=SYSTEM_EXTRA_INVESTMENT,
                 json_tools_fallback=["yfinance_lookup"],
             )

@@ -30,16 +30,15 @@ STEPS_FALLBACK_INVOICE = [
 # If the model emits these on the investment specialist path, they are wrong — prefer yfinance_lookup.
 _BUDGET_TOOL_IDS = frozenset({"list_transactions", "set_budget", "categorize_spending"})
 
-CRISIS_KEYWORDS = [
-    "100%",
-    "all my money",
-    "nothing left",
-    "broke",
-    "can't pay rent",
-    "evicted",
-    "no income",
-    "lost my job",
-]
+# Only explicit first-person distress in the current request should trigger
+# the emergency response. Percentages, old turns and market data are not signals.
+_CASH_EMERGENCY = re.compile(
+    r"\b(?:i(?:'m| am|’m) (?:completely |totally )?broke|"
+    r"i (?:can't|can’t|cannot|can no longer) (?:afford |pay )(?:my )?(?:rent|food|bills)|"
+    r"i (?:have|have got) (?:no income|nothing left|no money left)|"
+    r"i (?:just )?lost my job|i(?:'m| am|’m) being evicted|i (?:was|got) evicted|"
+    r"i (?:lost|spent) all my money)\b", re.I,
+)
 
 SYSTEM = (
     "You are FinMate, a helpful financial assistant. Always reply in English only.\n"
@@ -468,8 +467,9 @@ def generate(
     system_extra: str | None = None,
     json_tools_fallback: list[str] | None = None,
     max_new_tokens: int | None = None,
+    current_request: str | None = None,
 ) -> str:
-    if any(kw in user_message.lower() for kw in CRISIS_KEYWORDS):
+    if _CASH_EMERGENCY.search(current_request if current_request is not None else user_message):
         return (
             "[AGENT: BUDGET]\n\n"
             "This is a cash emergency - your first priority is covering rent, food, and utilities before anything else. "

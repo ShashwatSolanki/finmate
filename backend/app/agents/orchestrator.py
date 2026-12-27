@@ -111,7 +111,7 @@ def run_turn(
                 logger.warning("FINMATE_USE_LLM is on but no adapter weights found; using rule-based agents.")
             else:
                 prompt = _compose_llm_user_message(user_message, rag_context)
-                reply = finmate.finalize_llm_reply(finmate.generate(prompt))
+                reply = finmate.finalize_llm_reply(finmate.generate(prompt, current_request=user_message))
                 route = finmate.route_key_from_reply(reply)
                 agent_enum = _ROUTE_TO_AGENT.get(route, AgentName.BUDGET_PLANNER)
                 steps = finmate.extract_planned_steps(reply)

@@ -1378,6 +1378,7 @@ def run(
                     "When there is no expense history, explain a budgeting method and ask for missing inputs. "
                     "Never treat missing expenses as zero. "
                     "When the question asks for arithmetic, calculate only from the stated figures.",
+                    current_request=request,
                     json_tools_fallback=["list_transactions", "set_budget"],
                 )
             )

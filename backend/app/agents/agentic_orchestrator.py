@@ -281,7 +281,7 @@ def _synthesize(
                     f"Verified observations:\n{observation_text}"
                 )
                 synthesized = finmate.finalize_llm_reply(
-                    finmate.generate(prompt, max_new_tokens=256)
+                    finmate.generate(prompt, max_new_tokens=256, current_request=message)
                 )
                 # A weak local model may collapse a multi-agent request into only
                 # the primary agent's answer. Reject that synthesis and preserve
