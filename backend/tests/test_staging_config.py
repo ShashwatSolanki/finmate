@@ -40,6 +40,11 @@ def test_staging_rejects_mock_google_auth():
         _staging_settings(auth_allow_mock_google=True)
 
 
+def test_mock_google_auth_is_rejected_in_unknown_environments():
+    with pytest.raises(ValidationError, match="AUTH_ALLOW_MOCK_GOOGLE"):
+        _staging_settings(app_env="qa", auth_allow_mock_google=True)
+
+
 def test_staging_accepts_complete_resend_and_redis_configuration():
     settings = _staging_settings()
     assert settings.app_env == "staging"

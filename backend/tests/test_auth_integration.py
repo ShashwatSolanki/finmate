@@ -254,6 +254,7 @@ class AuthIntegrationTests(unittest.TestCase):
         # Verify linked status
         me_res = self.client.get("/api/users/me", headers=user_header)
         self.assertTrue(me_res.json()["google_linked"])
+        self.assertEqual(me_res.json()["auth_provider"], "google")
 
         # Unlink Google account
         unlink_res = self.client.post("/api/auth/unlink/google", headers=user_header)
@@ -262,6 +263,7 @@ class AuthIntegrationTests(unittest.TestCase):
         # Verify unlinked status
         me_res = self.client.get("/api/users/me", headers=user_header)
         self.assertFalse(me_res.json()["google_linked"])
+        self.assertEqual(me_res.json()["auth_provider"], "local")
 
     def test_06_logout(self):
         login_res = self.client.post(
