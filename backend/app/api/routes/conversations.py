@@ -1,7 +1,8 @@
 import json
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from decimal import Decimal
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -10,8 +11,10 @@ from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
-from app.db.models import ChatMessage, ChatSession, MemoryChunk, User
+from app.api.routes.transactions import Currency
+from app.db.models import ChatMessage, ChatSession, MemoryChunk, Transaction, User
 from app.db.session import get_db
+from app.invoice.attachments import looks_like_food, receipt_date
 from app.invoice.schemas import StructuredInvoice
 
 router = APIRouter()
@@ -67,6 +70,17 @@ class MessageOut(BaseModel):
     def from_row(cls, row: ChatMessage) -> "MessageOut":
         raw = row.metadata_
         metadata = {str(k): str(v) for k, v in raw.items()} if isinstance(raw, dict) else None
+        if metadata and metadata.get("source") == "invoice_import" and not metadata.get("transaction_id"):
+            try:
+                invoice = StructuredInvoice.model_validate_json(metadata["invoice_payload"])
+            except (KeyError, ValueError):
+                pass
+            else:
+                issued = receipt_date(invoice.invoice_date)
+                if issued:
+                    metadata["suggested_date"] = issued.isoformat()
+                if looks_like_food(invoice):
+                    metadata["suggested_category"] = "Food"
         return cls(
             id=row.id,
             role=row.role,
@@ -371,6 +385,74 @@ def create_invoice_import(
     if session.title == "New chat" or not session.title.strip():
         session.title = f"Invoice: {body.filename}"[:200]
     session.updated_at = created_at
+    db.commit()
+    db.refresh(message)
+    return MessageOut.from_row(message)
+
+
+class ReceiptExpense(BaseModel):
+    amount: Decimal = Field(gt=0, max_digits=14, decimal_places=2)
+    currency: Currency
+    category: str = Field(min_length=1, max_length=64, pattern=r"^[^\x00]*$")
+    occurred_on: date
+    confirm_duplicate: bool = False
+
+    @field_validator("category")
+    @classmethod
+    def require_category(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Enter a category.")
+        return value.strip()
+
+
+@router.post("/{session_id}/invoice-imports/{message_id}/expense", response_model=MessageOut)
+def save_receipt_expense(
+    session_id: uuid.UUID,
+    message_id: uuid.UUID,
+    body: ReceiptExpense,
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+) -> MessageOut:
+    """Record one reviewed debit and link it to the original attachment atomically."""
+    _session_for_user(db, current.id, session_id)
+    # Serialize saves for this account so a second tab sees the first tab's debit.
+    db.scalar(select(User.id).where(User.id == current.id).with_for_update())
+    message = db.scalar(
+        select(ChatMessage).where(
+            ChatMessage.id == message_id, ChatMessage.session_id == session_id,
+            ChatMessage.role == "user", ChatMessage.metadata_["source"].as_string() == "invoice_import",
+        ).execution_options(populate_existing=True)
+    )
+    if not message:
+        raise HTTPException(404, "Receipt not found.")
+    metadata = message.metadata_
+    if metadata.get("transaction_id"):
+        return MessageOut.from_row(message)
+    if not body.confirm_duplicate and db.scalar(
+        select(Transaction.id).where(
+            Transaction.user_id == current.id, Transaction.occurred_on == body.occurred_on,
+            Transaction.currency == body.currency, Transaction.amount == -body.amount,
+        ).limit(1)
+    ):
+        raise HTTPException(
+            409, "An expense with the same date, amount and currency already exists. "
+            "Save only if this is a different purchase.",
+        )
+    try:
+        invoice = StructuredInvoice.model_validate_json(metadata["invoice_payload"])
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(422, "This receipt is unreadable. Please upload it again.") from exc
+    transaction = Transaction(
+        user_id=current.id, amount=-body.amount, currency=body.currency,
+        category=body.category, occurred_on=body.occurred_on,
+        description=invoice.vendor_name or metadata.get("filename") or "Receipt",
+    )
+    db.add(transaction)
+    db.flush()
+    message.metadata_ = {
+        **metadata, "transaction_id": str(transaction.id), "expense_date": body.occurred_on.isoformat(),
+        "expense_category": body.category, "expense_amount": f"{body.amount:.2f}", "expense_currency": body.currency,
+    }
     db.commit()
     db.refresh(message)
     return MessageOut.from_row(message)

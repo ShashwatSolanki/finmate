@@ -196,6 +196,11 @@ em { color: var(--primary); }
 .invoice-attachment-details li, .csv-attachment-preview-list li { display: flex; justify-content: space-between; border-bottom: 1px solid var(--border); padding-block: 6px; gap: 10px; }
 .invoice-attachment-totals { display: grid; text-align: right; }
 .invoice-attachment-fields, .csv-attachment-caption, .csv-attachment-no-preview { color: var(--muted); font-size: 13px; margin-top: 8px; }
+.expense-action, .expense-saved { margin-top: 12px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; justify-content: space-between; }
+.expense-saved, .expense-review { background: var(--sage); color: var(--deep); padding: 14px; margin-top: 12px; border-radius: 12px; }
+.expense-saved { justify-content: flex-start; font-weight: 600; }
+.expense-review fieldset { border: 0; padding: 0; margin: 12px 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 174px), 1fr)); gap: 10px; min-width: 0; }
+.expense-review :is(label, input) { min-width: 0; }
 .csv-preview-toggle { padding-left: 0; color: var(--primary); }
 .invoice-export-actions { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 12px; gap: 10px; }
 .invoice-export-actions details { width: 100%; }

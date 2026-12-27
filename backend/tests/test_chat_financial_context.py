@@ -217,3 +217,72 @@ def test_orchestration_preserves_specialist_evidence_and_partial_failure_score(d
     assert single.metadata["source"] == "portfolio_holdings"
     assert combined.metadata["plan_steps"] == "2"
     assert "execution=0.50" in combined.metadata["confidence_factors"]
+
+
+@pytest.fixture
+def cafe(database, monkeypatch):
+    class ReportDate(date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 12, 28)
+
+    monkeypatch.setattr(budget_planner, "date", ReportDate)
+    user = User(id=uuid4(), email="cafe@example.test")
+    session = ChatSession(user_id=user.id, title="Cafe")
+    with database.begin() as db:
+        db.add_all([user, session])
+    upload = conversations.InvoiceImportCreate(
+        filename="test_bill.jpg", source_type="image", confidence="medium",
+        warnings=["Subtotal reconstructed from items."],
+        invoice={
+            "vendor_name": "The Hole in wall Cafe", "invoice_date": "28/11/25",
+            "invoice_number": "73430", "currency": "INR",
+            "line_items": [
+                {"description": "Breakfast tacos", "amount": "300.00"},
+                {"description": "French toast", "amount": "190.00"},
+                {"description": "Breakfast bake", "amount": "210.00"},
+                {"description": "Pancakes", "amount": "280.00"},
+            ],
+            "subtotal": "980.00", "tax": "49.00", "total": "1029.00",
+            "tax_breakdown": [{"label": label, "amount": "24.50"} for label in ("CGST", "SGST")],
+        },
+    )
+    with database() as db:
+        saved = conversations.create_invoice_import(session.id, upload, db, user)
+    return user, session.id, saved
+
+
+def test_confirmed_expense_saved_once_and_only_by_its_owner(database, cafe):
+    user, session_id, saved = cafe
+    body = conversations.ReceiptExpense(
+        amount="1029.00", currency="INR", category="Food", occurred_on=date(2026, 12, 5),
+    )
+    with database() as db:
+        other = User(id=uuid4(), email="other@example.test")
+        with pytest.raises(HTTPException) as exc:
+            conversations.save_receipt_expense(session_id, saved.id, body, db, other)
+        assert exc.value.status_code == 404
+        first = conversations.save_receipt_expense(session_id, saved.id, body, db, user)
+        retry = conversations.save_receipt_expense(session_id, saved.id, body, db, user)
+        transaction = db.query(Transaction).one()
+        assert transaction.amount == Decimal("-1029.00")
+        assert first.metadata["transaction_id"] == retry.metadata["transaction_id"] == str(transaction.id)
+        assert first.metadata["expense_date"] == "2026-12-05"
+        assert conversations.list_messages(session_id, db, user)[0].metadata == first.metadata
+
+
+def test_matching_bank_entry_requires_separate_confirmation(database, cafe):
+    user, session_id, saved = cafe
+    body = conversations.ReceiptExpense(
+        amount="1029.00", currency="INR", category="Food", occurred_on=date(2025, 11, 28),
+    )
+    with database() as db:
+        db.add(Transaction(user_id=user.id, amount=-1029, currency="INR", occurred_on=body.occurred_on))
+        db.commit()
+        with pytest.raises(HTTPException) as exc:
+            conversations.save_receipt_expense(session_id, saved.id, body, db, user)
+        assert exc.value.status_code == 409
+        assert db.query(Transaction).count() == 1
+        body.confirm_duplicate = True
+        conversations.save_receipt_expense(session_id, saved.id, body, db, user)
+        assert db.query(Transaction).count() == 2

@@ -4,6 +4,7 @@ import { Link } from "react-router-dom";
 import ChatComposerMenu from "../components/ChatComposerMenu";
 import ChatSidebar from "../components/ChatSidebar";
 import MessageMetadata from "../components/MessageMetadata";
+import ReceiptExpense from "../components/ReceiptExpense";
 import InvoiceExportActions from "../components/InvoiceExportActions";
 import { rememberConversation, replaceTurn, sidebarConversations, type ChatTurn, type ChatTurns } from "../lib/chatTurns";
 import { useAuth } from "../lib/auth";
@@ -136,6 +137,7 @@ export default function ChatPage({ visible = true }: { visible?: boolean }) {
   const [agent, setAgent] = useState("");
   const [input, setInput] = useState("");
   const [turns, setTurns] = useState<ChatTurns>({});
+  const [savingExpense, setSavingExpense] = useState(false);
   const [importBusy, setImportBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
@@ -143,7 +145,7 @@ export default function ChatPage({ visible = true }: { visible?: boolean }) {
   const [expandedCsvImports, setExpandedCsvImports] = useState<Record<string, boolean>>({});
 
   const loading = !!activeSessionId && turns[activeSessionId]?.phase === "pending";
-  const busy = loading || importBusy || historyBusy || historyError;
+  const busy = loading || importBusy || savingExpense || historyBusy || historyError;
 
   function updateTurn(id: string, turn?: ChatTurn, savedId = id) {
     setTurns(previous => replaceTurn(previous, id, turn, savedId));
@@ -546,7 +548,7 @@ export default function ChatPage({ visible = true }: { visible?: boolean }) {
     <div className={`app-shell ${sidebarOpen ? "sidebar-open" : ""} ${collapsed ? "collapsed" : ""}`}>
       <ChatSidebar
         onClose={() => setSidebarOpen(false)}
-        importing={importBusy}
+        importing={importBusy || savingExpense}
         conversations={sidebarChats}
         activeId={activeSessionId}
         onSelect={(id) => {
@@ -652,6 +654,16 @@ export default function ChatPage({ visible = true }: { visible?: boolean }) {
                           )}
                         </div>
                       </details>
+                      {activeSessionId && (
+                        <ReceiptExpense
+                          sessionId={activeSessionId}
+                          message={m}
+                          invoice={importedInvoice}
+                          disabled={busy}
+                          onBusy={setSavingExpense}
+                          onSaved={saved => setMessages(previous => previous.map(row => row.id === saved.id ? saved : row))}
+                        />
+                      )}
                     </div>
                   )}
                   {importedCsv && (

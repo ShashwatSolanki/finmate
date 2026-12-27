@@ -15,9 +15,10 @@ from sqlalchemy.orm import Session
 from app.agents.budget_planner import _expense_window
 from app.agents.text_utils import strip_specialist_observations
 from app.agents.types import AgentName, AgentResult
-from app.db.models import ChatMessage, ChatSession, MemoryChunk, Transaction
+from app.db.models import MemoryChunk, Transaction
 from app.config import settings
 from app.invoice.parse_invoice import parse_invoice_text
+from app.invoice.attachments import latest_invoice_metadata
 from app.invoice.schemas import ParsedLineItem, StructuredInvoice, TaxBreakdownItem
 from app.ml.finmate import generate
 
@@ -445,23 +446,7 @@ def _invoice_from_memory_text(text: str) -> StructuredInvoice | None:
 def _invoice_from_recent_upload(db: Session, user_id: UUID) -> StructuredInvoice | None:
     """Load the most recent parsable saved invoice when the user refers to an upload."""
     if "chat_session_id" in db.info:
-        session_id = db.info["chat_session_id"]
-        if not session_id:
-            return None
-        # Read the exact attachment rather than trying to parse a truncated
-        # memory snippet. Old or other-session evidence must not fill gaps.
-        metadata = db.scalar(
-            select(ChatMessage.metadata_)
-            .join(ChatSession)
-            .where(
-                ChatSession.user_id == user_id,
-                ChatSession.id == session_id,
-                ChatMessage.role == "user",
-                ChatMessage.metadata_["source"].as_string() == "invoice_import",
-            )
-            .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
-            .limit(1)
-        )
+        metadata = latest_invoice_metadata(db, user_id)
         if not metadata:
             return None
         try:
