@@ -5,6 +5,7 @@ import ChatComposerMenu from "../components/ChatComposerMenu";
 import ChatSidebar from "../components/ChatSidebar";
 import MessageMetadata from "../components/MessageMetadata";
 import InvoiceExportActions from "../components/InvoiceExportActions";
+import { rememberConversation, replaceTurn, sidebarConversations, type ChatTurn, type ChatTurns } from "../lib/chatTurns";
 import { useAuth } from "../lib/auth";
 import {
   apiFetch,
@@ -116,12 +117,11 @@ function readTransactionCsvAttachment(metadata?: Record<string, string> | null):
   };
 }
 
-export default function ChatPage() {
+export default function ChatPage({ visible = true }: { visible?: boolean }) {
   const { token, user } = useAuth();
   const [collapsed, setCollapsed] = useState(false);
   const [historyBusy, setHistoryBusy] = useState(false);
   const [historyError, setHistoryError] = useState(false);
-  const selection = useRef(0);
   const listVersion = useRef(0);
   const menuButton = useRef<HTMLButtonElement>(null);
   const activeRef = useRef<string | null>(null);
@@ -135,12 +135,19 @@ export default function ChatPage() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [agent, setAgent] = useState("");
   const [input, setInput] = useState("");
-  const [loading, setLoading] = useState(false);
+  const [turns, setTurns] = useState<ChatTurns>({});
   const [importBusy, setImportBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [expandedCsvImports, setExpandedCsvImports] = useState<Record<string, boolean>>({});
+
+  const loading = !!activeSessionId && turns[activeSessionId]?.phase === "pending";
+  const busy = loading || importBusy || historyBusy || historyError;
+
+  function updateTurn(id: string, turn?: ChatTurn, savedId = id) {
+    setTurns(previous => replaceTurn(previous, id, turn, savedId));
+  }
 
   const loadConversations = useCallback(async () => {
     if (!token) return;
@@ -196,14 +203,15 @@ export default function ChatPage() {
   );
 
   useEffect(() => {
-    void loadConversations();
-  }, [loadConversations]);
+    if (visible) void loadConversations();
+    else setSidebarOpen(false);
+  }, [loadConversations, visible]);
 
   useEffect(() => () => { messagesAbortRef.current?.abort(); }, []);
 
   useEffect(() => {
     if (!sidebarOpen) return;
-    const main = document.querySelector("main");
+    const main = threadRef.current?.closest("main");
     main?.setAttribute("inert", "");
     document.querySelector<HTMLButtonElement>(".mobile-close")?.focus();
     const close = (event: KeyboardEvent) => {
@@ -223,19 +231,19 @@ export default function ChatPage() {
 
   useEffect(() => {
     const el = composerRef.current;
-    if (!el) return;
+    if (!visible || !el) return;
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
-  }, [input]);
+  }, [input, visible]);
 
   useEffect(() => {
-    if (!shouldAutoScrollRef.current) return;
+    if (!visible || !shouldAutoScrollRef.current) return;
     const el = threadRef.current;
     if (!el) return;
     // Scroll only the message pane. scrollIntoView() can bubble scrolling to
     // the page/root and make the fixed chat header appear to disappear.
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-  }, [messages, loading]);
+  }, [messages, loading, visible]);
 
   function handleThreadScroll() {
     const el = threadRef.current;
@@ -246,12 +254,10 @@ export default function ChatPage() {
 
   async function startNewChat() {
     if (!token) return;
-    selection.current++;
     messagesAbortRef.current?.abort();
     activeRef.current = null;
     setHistoryBusy(false);
     setHistoryError(false);
-    setLoading(false);
     setActiveSessionId(null);
     setAgent("");
     setMessages([]);
@@ -263,16 +269,23 @@ export default function ChatPage() {
 
   async function selectConversation(id: string) {
     if (id === activeRef.current && !historyError) return;
-    selection.current++;
-    activeRef.current = id;
-    setAgent("");
-    setMessages([]);
-    setInput("");
-    setLoading(false);
-    setActiveSessionId(id);
-    void loadMessages(id);
-    setError(null);
+    messagesAbortRef.current?.abort();
+    const turn = turns[id];
+    const sessionId = turn?.phase === "failed" && id.startsWith("local-") ? null : id;
+    activeRef.current = sessionId;
+    setActiveSessionId(sessionId);
+    setAgent(turn?.agent ?? "");
+    setMessages(turn?.messages ?? []);
+    setInput(turn?.draft ?? "");
+    setError(turn?.error ?? null);
     setStatus(null);
+    setHistoryError(false);
+    if (turn) {
+      setHistoryBusy(false);
+      if (turn.phase !== "pending") updateTurn(id);
+    } else {
+      void loadMessages(id);
+    }
     shouldAutoScrollRef.current = true;
   }
 
@@ -288,6 +301,7 @@ export default function ChatPage() {
       if (!response.ok) {
         throw new Error(await readApiError(response, "Could not delete this chat."));
       }
+      updateTurn(id);
       if (activeRef.current === id) void startNewChat();
       await loadConversations();
       setStatus("Chat deleted.");
@@ -317,90 +331,86 @@ export default function ChatPage() {
     }
   }
 
-  async function sendMessage(userText: string, agentOverride?: string) {
-    if (!token || !userText.trim() || loading) return;
+  async function onSend(e: FormEvent) {
+    e.preventDefault();
+    const prompt = input.trim();
+    if (!token || !prompt || busy) return;
 
-    const origin = selection.current;
-    const trimmed = userText.trim();
+    // A first turn receives its permanent session ID only after the server saves it.
+    const id = activeSessionId ?? nextTempMessageId("local");
+    const preview = prompt.replace(/\s+/g, " ");
+    const turn: ChatTurn = {
+      title: conversations.find(c => c.id === id)?.title ?? (preview.length > 60 ? preview.slice(0, 60) + "…" : preview),
+      agent,
+      phase: "pending",
+      messages: [...messages, {
+        id: nextTempMessageId("user"),
+        role: "user",
+        content: prompt,
+        agent: null,
+        created_at: new Date().toISOString(),
+      }],
+    };
+    activeRef.current = id;
+    setActiveSessionId(id);
+    updateTurn(id, turn);
+    setMessages(turn.messages);
+    setInput("");
     setError(null);
     setStatus(null);
-    setLoading(true);
     shouldAutoScrollRef.current = true;
 
-    const optimisticUser: ChatMessage = {
-      id: nextTempMessageId("user"),
-      role: "user",
-      content: trimmed,
-      agent: null,
-      created_at: new Date().toISOString(),
-    };
-    setMessages((prev) => [...prev, optimisticUser]);
-
-    let committed = false;
     try {
-      const payload: Record<string, unknown> = { message: trimmed };
-      const chosenAgent = agentOverride ?? agent;
-      if (chosenAgent) payload.agent = chosenAgent;
-      if (activeSessionId) payload.session_id = activeSessionId;
-
       const res = await apiFetch("/api/chat/message", {
         method: "POST",
         headers: authHeaders(token),
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          message: prompt,
+          agent: agent || undefined,
+          session_id: activeSessionId ?? undefined,
+        }),
       });
       if (!res.ok) throw new Error(await readApiError(res, "Message could not be sent."));
-
       const data = (await res.json()) as ChatResponse;
-      committed = true;
-      if (selection.current !== origin) {
-        if (data.session_id && data.session_id === activeRef.current) void loadMessages(data.session_id);
-        void loadConversations();
-        return;
-      }
-      const assistantText = cleanAssistantText(data.reply) || data.reply;
-
-      const assistantMsg: ChatMessage = {
-        id: nextTempMessageId("assistant"),
-        role: "assistant",
-        content: assistantText,
-        agent: data.agent,
-        metadata: data.metadata ?? null,
-        created_at: new Date().toISOString(),
+      const savedId = data.session_id ?? activeSessionId;
+      if (!savedId) throw new Error("The server didn't return a chat ID. Check your history before retrying.");
+      const completed: ChatTurn = {
+        ...turn,
+        phase: "ready",
+        messages: [...turn.messages, {
+          id: nextTempMessageId("assistant"),
+          role: "assistant",
+          content: cleanAssistantText(data.reply) || data.reply,
+          agent: data.agent,
+          metadata: data.metadata ?? null,
+          created_at: new Date().toISOString(),
+        }],
       };
-      setMessages((prev) => [...prev, assistantMsg]);
-
-      if (data.session_id) {
-        activeRef.current = data.session_id;
-        setActiveSessionId(data.session_id);
+      setConversations(previous => rememberConversation(previous, savedId, completed));
+      if (activeRef.current === id) {
+        activeRef.current = savedId;
+        setActiveSessionId(savedId);
+        setMessages(completed.messages);
+        updateTurn(id);
+        requestAnimationFrame(() => {
+          if (activeRef.current === savedId) composerRef.current?.focus();
+        });
+      } else {
+        updateTurn(id, completed, savedId);
       }
-      // History refreshes are best-effort once the turn is committed, so a
-      // sidebar failure cannot remove a message the backend already saved.
       void loadConversations();
     } catch (err) {
-      if (selection.current !== origin) return;
-      if (!committed) {
-        setMessages((prev) => prev.filter((m) => m.id !== optimisticUser.id));
-        setError(err instanceof Error ? err.message : "Send failed");
-        throw err;
+      const message = err instanceof Error ? err.message : "Send failed";
+      if (activeRef.current === id) {
+        updateTurn(id);
+        activeRef.current = activeSessionId;
+        setActiveSessionId(activeSessionId);
+        setMessages(messages);
+        setInput(prompt);
+        setError(message);
+      } else {
+        updateTurn(id, { ...turn, phase: "failed", messages, draft: prompt, error: message });
       }
-      setStatus("Your message was saved, but the conversation list could not be refreshed.");
-    } finally {
-      if (selection.current === origin) {
-        setLoading(false);
-        requestAnimationFrame(() => composerRef.current?.focus());
-      }
-    }
-  }
-
-  async function onSend(e: FormEvent) {
-    e.preventDefault();
-    if (!input.trim() || loading || importBusy || historyBusy || historyError) return;
-    const userText = input.trim();
-    setInput("");
-    try {
-      await sendMessage(userText);
-    } catch {
-      setInput(userText);
     }
   }
 
@@ -529,15 +539,15 @@ export default function ChatPage() {
   }
 
   const empty = !activeSessionId && !messages.length && !loading;
-  const busy = loading || importBusy || historyBusy || historyError;
-  const title = conversations.find(c => c.id === activeSessionId)?.title;
+  const sidebarChats = sidebarConversations(conversations, turns);
+  const title = sidebarChats.find(c => c.id === activeSessionId)?.title;
   const name = user?.display_name?.trim().split(/\s+/)[0];
   return (
     <div className={`app-shell ${sidebarOpen ? "sidebar-open" : ""} ${collapsed ? "collapsed" : ""}`}>
       <ChatSidebar
         onClose={() => setSidebarOpen(false)}
         importing={importBusy}
-        conversations={conversations}
+        conversations={sidebarChats}
         activeId={activeSessionId}
         onSelect={(id) => {
           void selectConversation(id);
@@ -821,4 +831,3 @@ export default function ChatPage() {
     </div>
   );
 }
-

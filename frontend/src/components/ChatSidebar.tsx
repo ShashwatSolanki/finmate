@@ -2,10 +2,11 @@ import { useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { ArrowLeftRight, Check, ChartNoAxesCombined, FileText, LogOut, MessageSquare, Pencil, Plus, Search, Settings, Trash2, X } from "lucide-react";
 import Brand from "./Brand";
+import type { ChatTurn } from "../lib/chatTurns";
 import { useAuth } from "../lib/auth";
 
 type Props = {
-  conversations: { id: string; title: string }[];
+  conversations: { id: string; title: string; phase?: ChatTurn["phase"] }[];
   activeId: string | null;
   onSelect: (id: string) => void;
   onNewChat: () => void;
@@ -103,10 +104,16 @@ export default function ChatSidebar({
             ) : (
               <>
                 <button type="button" disabled={importing} className="conversation-btn" aria-current={activeId === c.id} onClick={() => onSelect(c.id)}>
-                  <MessageSquare/><span>{c.title}</span>
+                  <MessageSquare/>
+                  <span>{c.title}
+                    {c.phase && <small className={`turn-status ${c.phase}`}>
+                      {{ pending: "Replying…", ready: "Reply ready", failed: "Send failed · Review draft" }[c.phase]}
+                    </small>}
+                  </span>
                 </button>
                 <button
                   type="button"
+                  disabled={c.phase === "pending" || c.id.startsWith("local-")}
                   className="conversation-rename"
                   title="Rename chat"
                   aria-label={`Rename chat ${c.title}`}
@@ -119,7 +126,7 @@ export default function ChatSidebar({
                   className="conversation-delete"
                   title="Delete chat"
                   aria-label={`Delete chat ${c.title}`}
-                  disabled={importing || deletingId === c.id}
+                  disabled={importing || deletingId === c.id || c.phase === "pending" || c.id.startsWith("local-")}
                   onClick={() => void handleDelete(c.id, c.title)}
                 >
                   {deletingId === c.id ? "…" : <Trash2/>}

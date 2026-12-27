@@ -1,4 +1,4 @@
-import { Navigate, Route, Routes } from "react-router-dom";
+import { Navigate, Outlet, Route, Routes, useMatch } from "react-router-dom";
 import { GuestRoute, ProtectedRoute } from "./components/ProtectedRoute";
 import { AuthProvider } from "./lib/auth";
 import ChatPage from "./pages/ChatPage";
@@ -6,6 +6,17 @@ import ForgotPasswordPage from "./pages/ForgotPasswordPage";
 import LoginPage from "./pages/LoginPage";
 import RegisterPage from "./pages/RegisterPage";
 import SettingsPage from "./pages/SettingsPage";
+
+// Keep in-flight chat turns alive while the signed-in user visits Settings.
+function Workspace() {
+  const visible = !!useMatch("/chat");
+  return (
+    <>
+      <div hidden={!visible}><ChatPage visible={visible} /></div>
+      <Outlet />
+    </>
+  );
+}
 
 export default function App() {
   return (
@@ -20,8 +31,10 @@ export default function App() {
         </Route>
 
         <Route element={<ProtectedRoute />}>
-          <Route path="/chat" element={<ChatPage />} />
-          <Route path="/settings" element={<SettingsPage />} />
+          <Route element={<Workspace />}>
+            <Route path="/chat" element={null} />
+            <Route path="/settings" element={<SettingsPage />} />
+          </Route>
         </Route>
 
         <Route path="*" element={<Navigate to="/chat" replace />} />
