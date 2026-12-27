@@ -252,6 +252,53 @@ def cafe(database, monkeypatch):
     return user, session.id, saved
 
 
+def test_spending_questions_explain_older_receipt_in_same_chat_only(database, cafe):
+    user, session_id, saved = cafe
+    assert saved.metadata["suggested_category"] == "Food"
+    assert saved.metadata["suggested_date"] == "2025-11-28"
+    with database() as db:
+        for prompt in ("how much have i spent on foods recently", "how much have i spent in total"):
+            response = chat.chat_message(chat.ChatRequest(message=prompt, session_id=session_id), db, user)
+            assert response.agent == AgentName.BUDGET_PLANNER
+            assert "last 30 days" in response.reply
+            assert "The Hole in wall Cafe" in response.reply
+            assert "INR 1,029.00 including INR 49.00 tax" in response.reply
+            assert "28 Nov 2025, outside this period" in response.reply
+            assert "single spending category" not in response.reply
+            assert "Duplicate-risk" not in response.reply
+        assert db.query(Transaction).count() == 0
+        other = chat.chat_message(chat.ChatRequest(message=prompt), db, user)
+        assert "Cafe" not in other.reply
+        db.info["chat_session_id"] = session_id
+        assert "Cafe" not in budget_planner.run(uuid4(), prompt, db).reply
+        assert "Cafe" not in budget_planner.run(user.id, "How much did I spend on rent?", db).reply
+
+
+@pytest.mark.parametrize("issued, expected", [
+    ("2026-12-15", "Save as expense"), ("unclear", "couldn't verify its date"),
+])
+def test_unsaved_receipt_and_food_groups_remain_separate(database, cafe, issued, expected):
+    user, session_id, saved = cafe
+    with database() as db:
+        attachment = db.get(ChatMessage, saved.id)
+        original = attachment.metadata_["invoice_payload"]
+        attachment.metadata_ = {**attachment.metadata_, "invoice_payload": original.replace("28/11/25", issued)}
+        for category, amount in [("Food", -100), ("Groceries", -20), ("Dining", -5), ("Rent", -99), ("Food", 3)]:
+            db.add(Transaction(user_id=user.id, category=category, amount=amount, currency="INR",
+                               occurred_on=date(2026, 12, 15)))
+        db.commit()
+        db.info["chat_session_id"] = session_id
+        for term in ("food", "foods"):
+            answer = budget_planner.run(user.id, f"How much have I spent on {term} recently?", db)
+            assert "INR 125.00 on Food" in answer.reply
+            assert "INR 1,029.00" in answer.reply
+            assert expected in answer.reply
+        total = budget_planner.run(user.id, "How much have I spent in total?", db)
+        assert "INR 224.00" in total.reply
+        assert "INR 1,029.00" in total.reply
+        assert db.query(Transaction).count() == 5
+
+
 def test_confirmed_expense_saved_once_and_only_by_its_owner(database, cafe):
     user, session_id, saved = cafe
     body = conversations.ReceiptExpense(
@@ -269,6 +316,11 @@ def test_confirmed_expense_saved_once_and_only_by_its_owner(database, cafe):
         assert first.metadata["transaction_id"] == retry.metadata["transaction_id"] == str(transaction.id)
         assert first.metadata["expense_date"] == "2026-12-05"
         assert conversations.list_messages(session_id, db, user)[0].metadata == first.metadata
+        db.info["chat_session_id"] = session_id
+        answer = budget_planner.run(user.id, "how much have i spent on foods recently", db)
+        assert "INR 1,029.00 on Food" in answer.reply
+        assert answer.reply.count("1,029.00") == 1
+        assert "2025" not in answer.reply
 
 
 def test_matching_bank_entry_requires_separate_confirmation(database, cafe):
@@ -286,3 +338,57 @@ def test_matching_bank_entry_requires_separate_confirmation(database, cafe):
         body.confirm_duplicate = True
         conversations.save_receipt_expense(session_id, saved.id, body, db, user)
         assert db.query(Transaction).count() == 2
+        db.info["chat_session_id"] = session_id
+        answer = budget_planner.run(user.id, "how much have i spent in total", db)
+        assert "28 Nov 2025 counts toward your all-time total only" in answer.reply
+
+
+def test_food_and_account_totals_for_named_month_after_confirmation(database, cafe):
+    user, session_id, saved = cafe
+    body = conversations.ReceiptExpense(
+        amount="1029.00", currency="INR", category="Food", occurred_on=date(2025, 11, 28),
+    )
+    with database() as db:
+        conversations.save_receipt_expense(session_id, saved.id, body, db, user)
+        for prompt in ("How much did I spend on food in November 2025?", "How much did I spend for Nov 2025?"):
+            response = chat.chat_message(chat.ChatRequest(message=prompt, session_id=session_id), db, user)
+            assert response.metadata["period_start"] == "2025-11-01"
+            assert response.metadata["period_end"] == "2025-11-30"
+            assert "November 2025" in response.reply
+            assert response.reply.count("INR 1,029.00") == 1
+            assert "outside this period" not in response.reply
+        overall = chat.chat_message(chat.ChatRequest(message="how much have i spent in total", session_id=session_id), db, user)
+        assert "all-time recorded spending totals INR 1,029.00" in overall.reply
+        assert "no saved expenses in the last 30 days" in overall.reply
+        explicit = budget_planner.run(user.id, "How much have I spent on food for all time?", db)
+        assert "INR 1,029.00 on Food" in explicit.reply
+        assert "outside this period" not in explicit.reply
+
+
+def test_total_includes_older_debits_but_keeps_currencies_and_time_ranges_separate(database, ledger):
+    with database() as db:
+        total = budget_planner.run(ledger, "How much have I spent in total?", db)
+        assert "all-time recorded spending totals INR 190.00, USD 100.00" in total.reply
+        assert "Total recorded expenses in INR: 100.00" in total.reply
+        assert "Total recorded expenses in USD: 100.00" in total.reply
+        assert total.metadata["also_includes_all_time"] == "true"
+        recent = budget_planner.run(ledger, "How much have I spent recently in total?", db)
+        assert "190.00" not in recent.reply
+        assert "all-time" not in recent.reply
+
+
+def test_unrelated_or_unreconciled_receipts_cannot_supply_food_amounts(database, cafe):
+    user, session_id, saved = cafe
+    with database() as db:
+        db.info["chat_session_id"] = session_id
+        attachment = db.get(ChatMessage, saved.id)
+        original = attachment.metadata_["invoice_payload"]
+        for payload in (
+            original.replace("1029.00", "9000.00"),
+            original.replace("Cafe", "Tech").replace("Breakfast", "Laptop").replace("Pancakes", "Keyboard"),
+        ):
+            attachment.metadata_ = {**attachment.metadata_, "invoice_payload": payload}
+            db.flush()
+            result = budget_planner.run(user.id, "How much have I spent on foods recently?", db)
+            assert "1,029.00" not in result.reply
+            assert "9,000.00" not in result.reply

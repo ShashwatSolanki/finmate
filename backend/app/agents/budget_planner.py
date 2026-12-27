@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 import re
 from datetime import date, timedelta
 from decimal import Decimal
@@ -15,6 +16,8 @@ from app.agents.text_utils import strip_specialist_observations
 from app.agents.types import AgentName, AgentResult
 from app.config import settings
 from app.db.models import ChatMessage, ChatSession, MemoryChunk, Transaction
+from app.invoice.attachments import latest_invoice_metadata, looks_like_food, receipt_date
+from app.invoice.schemas import StructuredInvoice, validate_invoice_totals
 from app.ml.finmate import finalize_llm_reply, generate, llm_available
 from app.services.spending_insights import category_delta_vs_prior_month
 
@@ -100,7 +103,11 @@ def _extract_balance_remainder(message: str) -> tuple[Decimal, Decimal, dict[str
 
 
 _CATEGORY_ALIASES: dict[str, tuple[str, ...]] = {
-    "food": ("food", "groceries", "grocery", "dining", "restaurant", "restaurants"),
+    "food": (
+        "food", "foods", "groceries", "grocery", "dining", "dining out", "eating out",
+        "restaurant", "restaurants", "cafe", "cafes", "café", "cafés", "food & dining", "food delivery",
+        "food and dining", "food & drink", "food and drink", "food & beverages", "food and beverages",
+    ),
     "rent": ("rent", "housing"),
     "transport": ("transport", "transportation", "travel", "fuel", "commute"),
     "utilities": ("utilities", "utility", "electricity", "water", "internet"),
@@ -230,6 +237,13 @@ def _contains_category_term(text: str, term: str) -> bool:
     return bool(re.search(rf"(?<![a-z]){re.escape(term)}(?![a-z])", text.casefold()))
 
 
+def _requests_food_group(request: str) -> bool:
+    return bool(re.search(r"\bfoods?\b", request, re.I)) and not any(
+        _contains_category_term(request, alias)
+        for alias in _CATEGORY_ALIASES["food"] if alias not in {"food", "foods"}
+    )
+
+
 def _requested_transaction_category(message: str, category_totals: dict[str, Decimal]) -> str | None:
     """Resolve one category even when it has no recent transactions.
 
@@ -263,6 +277,10 @@ def _requested_transaction_category(message: str, category_totals: dict[str, Dec
         for category in sorted(set(categories), key=len, reverse=True)
         if _contains_category_term(request, category)
     ]
+    if matched_groups and matched_groups[0][0] == "food" and _requests_food_group(request):
+        food_labels = set(categories).intersection(_CATEGORY_ALIASES["food"])
+        if not matches or set(matches) <= food_labels:
+            return next(iter(food_labels)) if len(food_labels) == 1 else "food"
     if len(matches) == 1:
         return matches[0]
     if len(matches) > 1:
@@ -286,6 +304,64 @@ def _requested_transaction_category(message: str, category_totals: dict[str, Dec
     # The category can be absent from all stored records. Return its intent so
     # the caller can report missing data instead of changing the subject.
     return canonical
+
+
+def _receipt_note(
+    db: Session, user_id: UUID, request: str, start: date, end: date, *,
+    food_only: bool = False, includes_all_time: bool = False,
+) -> str:
+    """Keep the attachment distinct from posted debits, even when their totals match."""
+    if re.search(r"\b(?:only (?:recorded|saved)|(?:transactions|debits) only|ignore (?:uploads|receipts))\b", request, re.I):
+        return ""
+    metadata = latest_invoice_metadata(db, user_id)
+    if not metadata:
+        return ""
+    try:
+        invoice = StructuredInvoice.model_validate_json(metadata.get("invoice_payload", ""))
+    except (TypeError, ValueError):
+        return ""
+    vendor = " ".join((invoice.vendor_name or "").split())[:100]
+    if metadata.get("transaction_id"):
+        if food_only and metadata.get("expense_category", "").casefold() not in _CATEGORY_ALIASES["food"]:
+            return ""
+        saved_date = receipt_date(metadata.get("expense_date"))
+        if saved_date and not start <= saved_date <= end:
+            if includes_all_time and saved_date < start:
+                return f"\n\nThe receipt dated {saved_date:%d %b %Y} counts toward your all-time total only."
+            return (
+                f"\n\nThe latest receipt has a purchase date of {saved_date:%d %b %Y}, outside this period. "
+                f"Ask about {saved_date:%B %Y} to see that expense."
+            )
+        return ""
+    if food_only and not looks_like_food(invoice):
+        return ""
+    receipt = f"Your receipt from {vendor}" if vendor else "The latest receipt in this chat"
+    try:
+        validate_invoice_totals(invoice)
+    except (ValueError, ArithmeticError):
+        return f"\n\n{receipt} needs review because its amounts don't match."
+    if (not invoice.total or invoice.total < 0 or metadata.get("confidence") == "low"
+            or not re.fullmatch(r"[a-zA-Z]{3,8}", invoice.currency)):
+        return f"\n\n{receipt} needs review before I can confirm its total."
+    currency = invoice.currency.upper()
+    details = f"{receipt} shows {currency} {_format_amount(invoice.total)}"
+    tax = invoice.tax or sum(t.amount for t in invoice.tax_breakdown)
+    if tax:
+        details += f" including {currency} {_format_amount(tax)} tax"
+    issued = receipt_date(invoice.invoice_date)
+    if not issued:
+        reason = "I couldn't verify its date, so I've kept it separate."
+    elif not start <= issued <= end:
+        reason = (
+            f"It's dated {issued:%d %b %Y}, outside this period. "
+            "If you haven't already recorded this purchase, choose “Save as expense”."
+        )
+    else:
+        reason = (
+            f"It's dated {issued:%d %b %Y}. If you paid it and haven't recorded it yet, "
+            "choose “Save as expense” on the receipt."
+        )
+    return f"\n\n{details}. {reason}"
 
 
 def _format_amount(value: Decimal) -> str:
@@ -317,9 +393,25 @@ def _is_month_comparison_request(message: str) -> bool:
     )
 
 
+_NAMED_MONTH = re.compile(
+    r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+    r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+((?:19|20)\d{2})\b",
+    re.I,
+)
+
+
 def _expense_window(message: str, today: date) -> tuple[date, date, str]:
     """Resolve an explicit calendar-month request or default to exactly 30 dates."""
     text = message.casefold()
+    months = _NAMED_MONTH.findall(text)
+    if re.search(r"\b(?:all[- ]time|ever spent|since the beginning)\b", text):
+        return date.min, today, "all time"
+    if len(months) == 1:
+        name, year = months[0]
+        month = "jan feb mar apr may jun jul aug sep oct nov dec".split().index(name[:3]) + 1
+        start = date(int(year), month, 1)
+        end = start.replace(day=calendar.monthrange(start.year, start.month)[1])
+        return start, end, f"{start:%B %Y} ({start.isoformat()} to {end.isoformat()})"
     if _PRIOR_MONTH.search(text) or re.search(r"\bmonth before (?:it|this)\b", text):
         current_start = date(today.year, today.month, 1)
         end = current_start - timedelta(days=1)
@@ -463,7 +555,7 @@ def _potential_duplicate_rows(
     end: date,
     *,
     limit: int = 8,
-    category: str | None = None,
+    category: str | tuple[str, ...] | None = None,
 ) -> list[str]:
     """Report exact-match transaction groups without changing or excluding records."""
     normalized_category = func.lower(func.trim(func.coalesce(Transaction.category, "")))
@@ -474,7 +566,8 @@ def _potential_duplicate_rows(
         Transaction.occurred_on <= end,
     ]
     if category:
-        filters.append(normalized_category == category.casefold())
+        labels = (category.casefold(),) if isinstance(category, str) else category
+        filters.append(normalized_category.in_(labels))
     rows = db.execute(
         select(
             Transaction.occurred_on,
@@ -516,7 +609,7 @@ def _duplicate_warning_lines(
     start: date,
     end: date,
     *,
-    category: str | None = None,
+    category: str | tuple[str, ...] | None = None,
 ) -> list[str]:
     findings = _potential_duplicate_rows(db, user_id, start, end, category=category)
     if not findings:
@@ -931,6 +1024,8 @@ def run(
     today = date.today()
     start, end, period_label = _expense_window(request, today)
     period = period_label.split(" (", 1)[0]
+    if period != "all time" and not _NAMED_MONTH.fullmatch(period):
+        period = "the " + period
     window_info = {
         "window_days": str((end - start).days + 1),
         "period_start": start.isoformat(),
@@ -1018,13 +1113,14 @@ def run(
     if (
         requested_category is None
         and asks_for_total
-        and re.search(r"\b(?:on|for)\s+(?!(?:the\s+)?(?:last|this|previous|current|prior|most recent)\b)[a-z]", request, re.I)
+        and re.search(
+            r"\b(?:on|for)\s+(?!(?:the\s+)?(?:last|this|previous|current|prior|most recent|all[- ]time)\b)[a-z]",
+            _NAMED_MONTH.sub("", request), re.I,
+        )
     ):
         reply = (
             "[AGENT: BUDGET]\n\n"
-            "I couldn't resolve that as a single spending category. Please ask about one category at a time, "
-            "or ask for a spending summary to see the categories recorded in your account. "
-            "I won't substitute an unrelated budget split for a transaction-total question.\n\n"
+            "Which single spending category should I check? You can also ask for a breakdown by category.\n\n"
             '{"intent":"transaction_category_clarification","steps":["Resolve requested category","Query recorded expenses"],'
             '"tools_needed":["list_transactions"],"notes":"request includes an ambiguous or unsupported category"}'
         )
@@ -1035,6 +1131,9 @@ def run(
             metadata={"source": "transaction_query_clarification", **window_info},
         )
     if requested_category is not None:
+        broad_food = requested_category in _CATEGORY_ALIASES["food"] and _requests_food_group(request)
+        labels = _CATEGORY_ALIASES["food"] if broad_food else (requested_category,)
+        receipt = _receipt_note(db, user_id, request, start, end, food_only=True) if broad_food else ""
         matching_rows = db.execute(
             select(
                 Transaction.currency,
@@ -1047,18 +1146,16 @@ def run(
                 Transaction.user_id == user_id,
                 Transaction.occurred_on >= start,
                 Transaction.occurred_on <= end,
-                func.lower(func.trim(Transaction.category)) == requested_category,
+                func.lower(func.trim(Transaction.category)).in_(labels),
                 Transaction.amount < 0,
             )
             .group_by(Transaction.currency)
         ).all()
         requested_display = category_display.get(requested_category, requested_category.title())
+        if broad_food:
+            requested_display = category_display.get("food", "Food")
         if not matching_rows:
-            prose = (
-                f"I couldn't find any recorded {requested_display} expenses in the {period}. "
-                "That is not an all-time total; older transactions or transactions filed under a different "
-                "category are outside this result. I won't estimate spending from unrelated categories."
-            )
+            prose = f"I couldn't find any recorded {requested_display} expenses in {period}." + receipt
             reply = (
                 "[AGENT: BUDGET]\n\n"
                 f"{prose}\n\n"
@@ -1082,16 +1179,17 @@ def run(
             result_currency, total = totals[0]
             prose = (
                 f"You spent {result_currency} {_format_amount(total)} on {requested_display} "
-                f"in the {period}, based on recorded debit transactions."
+                f"in {period}, based on recorded debit transactions."
             )
         else:
             prose = (
-                f"Your {requested_display} spending in the {period} is split by currency: "
+                f"Your {requested_display} spending in {period} is split by currency: "
                 + "; ".join(f"{cur} {_format_amount(total)}" for cur, total in totals)
                 + ". These currencies are not combined."
             )
+        prose += receipt
         duplicate_lines = _duplicate_warning_lines(
-            db, user_id, start, end, category=requested_category
+            db, user_id, start, end, category=labels
         )
         if duplicate_lines:
             prose += "\n\n" + "\n".join(duplicate_lines)
@@ -1113,7 +1211,53 @@ def run(
             },
         )
 
-    # Unqualified totals and mixed-currency ledgers need a complete breakdown.
+    if (
+        asks_for_total and not asks_for_data_report
+        and not _explicitly_requests_budget_plan(request)
+        and not _asks_for_investable_surplus(request)
+    ):
+        groups = _aggregate_expenses(db, user_id, start, end)
+        if not groups:
+            prose = f"I found no saved expenses in {period}, so I can't calculate your spending."
+        elif len(groups) == 1:
+            code, categories = next(iter(groups.items()))
+            prose = f"Your saved expenses total {code} {_format_amount(_currency_total(categories))} for {period}."
+        else:
+            prose = f"Your spending in {period} is split by currency.\n" + "\n".join(
+                f"Total recorded expenses in {code}: {_format_amount(_currency_total(categories))}"
+                for code, categories in sorted(groups.items())
+            )
+        report_start = start
+        currencies = set(groups)
+        # An unqualified "in total" often follows a question about recent
+        # spending. Give both figures when the account has older expenses.
+        if period == "the last 30 days" and re.search(r"\bin total[?.! ]*$", request, re.I) and not re.search(
+            r"\b(?:recently|last|past|days?|weeks?|months?|year|today|yesterday)\b", request, re.I
+        ):
+            older = _aggregate_expenses(db, user_id, date.min, start - timedelta(days=1))
+            if older:
+                report_start = date.min
+                currencies.update(older)
+                window_info["also_includes_all_time"] = "true"
+                combined = ", ".join(
+                    f"{code} {_format_amount(_currency_total(older.get(code, {})) + _currency_total(groups.get(code, {})))}"
+                    for code in sorted(currencies)
+                )
+                recent = prose if groups else "I found no saved expenses in the last 30 days."
+                prose = f"Your all-time recorded spending totals {combined}.\n{recent}"
+        prose += _receipt_note(db, user_id, request, start, end, includes_all_time=report_start < start)
+        if currencies:
+            warnings = _duplicate_warning_lines(db, user_id, report_start, end)
+            if warnings:
+                prose += "\n" + "\n".join(warnings)
+        return AgentResult(
+            agent=AgentName.BUDGET_PLANNER,
+            reply="[AGENT: BUDGET]\n\n" + prose,
+            planned_steps=["resolve_reporting_window", "aggregate_expense_debits"],
+            metadata={"source": "deterministic_spending_report", **window_info, "currency_groups": str(len(currencies))},
+        )
+
+    # Mixed-currency ledgers need a complete breakdown.
     # Never let the model report only the first currency as the account total.
     if asks_for_total or asks_for_data_report or db.scalar(
         select(Transaction.id).where(
@@ -1130,9 +1274,9 @@ def run(
     lines = [f"- {category_display.get(k, k)}: {v} {currency}" for k, v in top]
 
     if not lines:
-        data_summary = f"No recorded expenses found in the {period}."
+        data_summary = f"No recorded expenses found in {period}."
     else:
-        data_summary = f"Recorded expenses for the {period} by category:\n" + "\n".join(lines)
+        data_summary = f"Recorded expenses for {period} by category:\n" + "\n".join(lines)
         data_summary += f"\nTotal expenses: {total_flow} {currency}"
 
     mom = category_delta_vs_prior_month(db, user_id)
@@ -1156,7 +1300,7 @@ def run(
             f"Using your stated monthly income of {income:,.2f} {budget_currency}, "
             f"a simple 50/30/20 split gives roughly {needs:,.2f} for essentials, "
             f"{wants:,.2f} for flexible spending, and {savings:,.2f} for savings or debt payoff.\n\n"
-            f"I don't see recorded expenses for the {period}, so import CSV from Settings or add expenses "
+            f"I don't see recorded expenses for {period}, so import CSV from Settings or add expenses "
             "when you can — then I can compare actual spending to these caps category by category.\n\n"
             '{"intent":"budget_plan","steps":["Set caps from income split","Import transactions","Review categories weekly"],'
             '"tools_needed":["list_transactions","set_budget"],"notes":"income-based plan; no transaction data"}'
@@ -1195,7 +1339,7 @@ def run(
                 return _income_budget_reply()
             return (
                 "[AGENT: BUDGET]\n\n"
-                f"I don't see any recorded expenses in the {period}. "
+                f"I don't see any recorded expenses in {period}. "
                 "Share your monthly income or complete onboarding, and import CSV from Settings "
                 "so I can analyze real spending.\n\n"
                 '{"intent":"budget_plan","steps":["Import or add transactions","Review categories","Set weekly caps"],'
@@ -1205,7 +1349,7 @@ def run(
         mom_block = f"\n\n{mom}" if mom else ""
         return (
             "[AGENT: BUDGET]\n\n"
-            f"Recorded expenses for the {period} total {total_flow} {currency}:\n"
+            f"Recorded expenses for {period} total {total_flow} {currency}:\n"
             f"{top_lines}{mom_block}\n\n"
             "Focus cuts on the largest absolute categories first, then set a weekly cap on the top variable line "
             "and move a fixed amount to savings on payday.\n\n"
