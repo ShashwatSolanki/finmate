@@ -52,7 +52,7 @@ backend/app/agents/budget_planner.py
 
 Typical workflow:
 
-1. determine the 30-day lookback
+1. determine the requested calendar period or use the default 30-day lookback
 2. load the user's transactions
 3. determine currency
 4. aggregate spending by category
@@ -62,6 +62,8 @@ Typical workflow:
 8. calculate expense totals from debit transactions, grouped by currency
 9. optionally generate a natural-language response for advice/general summaries
 10. fall back to deterministic output if generation fails
+
+General budget coaching can use the configured local model even for a new account. This requires `FINMATE_USE_LLM=true` and a loadable base model and adapter. The prompt states when expenses are missing. Arithmetic, ledger lookups and spending reports use recorded or explicitly supplied figures. A missing history does not establish a zero balance.
 
 For a category-total question with no matching expenses in the last 30 days, the agent reports the missing records and the reporting window. It must not replace the requested lookup with an unrelated income-based budget split. The transaction database remains the source of truth.
 

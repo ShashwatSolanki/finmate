@@ -74,20 +74,14 @@ def extract_monthly_income(message: str, rag_context: str | None = None) -> tupl
     if rag_context and rag_context.strip():
         sources.append(rag_context)
 
+    # A direct statement such as "my salary is ..." must outrank a stored
+    # "Monthly income: ..." entry, regardless of the label's spelling.
     for text in sources:
-        m = _ONBOARDING_INCOME.search(text)
+        m = _ONBOARDING_INCOME.search(text) or _SALARY_INCOME.search(text)
         if m:
             currency = _currency_near_match(text, m)
             if currency == _CURRENCY_CONFLICT:
-                continue
-            return _parse_amount(m.group("amount")), currency
-
-    for text in sources:
-        m = _SALARY_INCOME.search(text)
-        if m:
-            currency = _currency_near_match(text, m)
-            if currency == _CURRENCY_CONFLICT:
-                continue
+                return None, None
             return _parse_amount(m.group("amount")), currency
 
     # Do not infer income from an unlabeled currency amount: it may be an invoice,

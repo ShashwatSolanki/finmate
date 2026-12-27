@@ -36,7 +36,7 @@ def test_monthly_category_aggregation_and_month_over_month_changes(database) -> 
                 Transaction(user_id=user_id, amount=Decimal("-100"), category="Food", occurred_on=date(2026, 1, 10)),
                 Transaction(user_id=user_id, amount=Decimal("-150"), category="Food", occurred_on=date(2026, 2, 10)),
                 Transaction(user_id=user_id, amount=Decimal("-50"), category="Travel", occurred_on=date(2026, 2, 11)),
-                Transaction(user_id=uuid4(), amount=Decimal("999"), category="Food", occurred_on=date(2026, 2, 10)),
+                Transaction(user_id=uuid4(), amount=Decimal("-999"), category="Food", occurred_on=date(2026, 2, 10)),
             ]
         )
 

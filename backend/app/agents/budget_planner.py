@@ -11,9 +11,10 @@ from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.agents.finance_context import extract_monthly_income
+from app.agents.text_utils import strip_specialist_observations
 from app.agents.types import AgentName, AgentResult
 from app.config import settings
-from app.db.models import MemoryChunk, Transaction
+from app.db.models import ChatMessage, ChatSession, MemoryChunk, Transaction
 from app.ml.finmate import finalize_llm_reply, generate, llm_available
 from app.services.spending_insights import category_delta_vs_prior_month
 
@@ -111,18 +112,14 @@ _CATEGORY_ALIASES: dict[str, tuple[str, ...]] = {
 
 def _original_user_request(message: str) -> str:
     """Remove Auto-mode observations before classifying intent or extracting amounts."""
-    for marker in (
-        "\n\n[Verified specialist observations]",
-        "\n\nPrior verified specialist observations.",
-    ):
-        if marker in message:
-            return message.split(marker, 1)[0].strip()
-    return message.strip()
+    return strip_specialist_observations(message)
 
 
 def _asks_for_transaction_total(message: str) -> bool:
     """Match a direct total-spending question, not any request that mentions expenses."""
     request = message.casefold()
+    if re.search(r"\bhow much (?:can|could|should|may|will)\b", request):
+        return False
     return bool(
         re.search(
             r"\bhow much\b.{0,35}\b(?:spend|spent|spending|expenses?|transactions?)\b",
@@ -294,10 +291,18 @@ def _requested_transaction_category(message: str, category_totals: dict[str, Dec
 def _format_amount(value: Decimal) -> str:
     return f"{value:,.2f}"
 
+
+_PRIOR_MONTH = re.compile(
+    r"\b(?:previous|prior|last|most recent)\s+(?:(?:full|complete)\s+)?(?:calendar\s+)?month\b", re.I
+)
+_CURRENT_MONTH = re.compile(r"\b(?:this|current)\s+(?:calendar\s+)?month\b|\bmonth to date\b", re.I)
+
+
 def _is_month_comparison_request(message: str) -> bool:
     text = _original_user_request(message).casefold()
     return bool(
         re.search(r"\bmonth[- ]over[- ]month\b", text)
+        or (_PRIOR_MONTH.search(text) and _CURRENT_MONTH.search(text))
         or (
             re.search(r"\bcompare\b", text)
             and re.search(
@@ -315,16 +320,12 @@ def _is_month_comparison_request(message: str) -> bool:
 def _expense_window(message: str, today: date) -> tuple[date, date, str]:
     """Resolve an explicit calendar-month request or default to exactly 30 dates."""
     text = message.casefold()
-    if re.search(
-        r"\b(?:previous|prior|last|most recent complete)\s+(?:full\s+)?calendar\s+month\b"
-        r"|\bmonth before (?:it|this)\b",
-        text,
-    ):
+    if _PRIOR_MONTH.search(text) or re.search(r"\bmonth before (?:it|this)\b", text):
         current_start = date(today.year, today.month, 1)
         end = current_start - timedelta(days=1)
         start = date(end.year, end.month, 1)
         return start, end, f"previous calendar month ({start.isoformat()} to {end.isoformat()})"
-    if re.search(r"\b(?:this|current)\s+calendar\s+month\b", text):
+    if _CURRENT_MONTH.search(text):
         start = date(today.year, today.month, 1)
         return start, today, f"current calendar month ({start.isoformat()} to {today.isoformat()})"
     start = today - timedelta(days=29)
@@ -379,6 +380,25 @@ def _currency_total(categories: dict[str, Decimal]) -> Decimal:
 
 def _latest_csv_import_summary(db: Session, user_id: UUID) -> tuple[str, int, int] | None:
     """Read the latest persisted CSV import receipt without inferring from transaction rows."""
+    if "chat_session_id" in db.info:
+        # The attachment is the source of truth in chat. Free-form user messages
+        # can also contain receipt-like text and must not replace a real receipt.
+        receipt = db.scalar(
+            select(ChatMessage.metadata_)
+            .join(ChatSession)
+            .where(
+                ChatSession.user_id == user_id,
+                ChatMessage.session_id == db.info["chat_session_id"],
+                ChatMessage.role == "user",
+                ChatMessage.metadata_["source"].as_string() == "transaction_csv_import",
+            )
+            .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
+            .limit(1)
+        )
+        if not receipt:
+            return None
+        return receipt["filename"], int(receipt["imported_count"]), int(receipt["skipped_count"])
+
     row = db.scalars(
         select(MemoryChunk)
         .where(
@@ -414,7 +434,7 @@ def _latest_csv_import_summary(db: Session, user_id: UUID) -> tuple[str, int, in
 def _asks_about_latest_csv_import(message: str) -> bool:
     return bool(
         re.search(
-            r"\b(?:latest|most recent|last)\s+csv\b|\btransactions?\s+imported\s+from\s+(?:the\s+)?(?:latest|most recent|last)\s+csv\b",
+            r"\b(?:latest|most recent|last)\s+csv\b",
             message,
             re.I,
         )
@@ -630,9 +650,13 @@ def _deterministic_spending_report(
     message: str,
     rag_context: str | None = None,
 ) -> AgentResult:
+    message = _original_user_request(message)
     today = date.today()
     if _is_month_comparison_request(message):
         newer, older = _previous_calendar_months(today)
+        if _CURRENT_MONTH.search(message):
+            older = newer
+            newer = (today.replace(day=1), today, today.strftime("%B %Y (month to date)"))
         newer_data = _aggregate_expenses(db, user_id, newer[0], newer[1])
         older_data = _aggregate_expenses(db, user_id, older[0], older[1])
         lines = [
@@ -741,14 +765,11 @@ def _deterministic_spending_report(
     )
     wants_surplus = _asks_for_investable_surplus(message)
     wants_budget_comparison = _explicitly_requests_budget_plan(message) or wants_surplus
-    has_potential_duplicate_expenses = (
-        _has_potential_duplicate_expenses(db, user_id, start, end)
-        if wants_surplus
-        else False
+    has_duplicate_expenses = wants_surplus and bool(totals) and _has_potential_duplicate_expenses(
+        db, user_id, start, end
     )
     if wants_surplus and (
-        _asks_for_surplus_prerequisites(message)
-        or has_potential_duplicate_expenses
+        _asks_for_surplus_prerequisites(message) or has_duplicate_expenses
     ):
         if income is not None:
             lines.append(
@@ -761,7 +782,7 @@ def _deterministic_spending_report(
         lines.append(
             "\nInvestable surplus estimate: NOT CALCULATED. The available record is not decision-ready."
         )
-        if has_potential_duplicate_expenses:
+        if has_duplicate_expenses:
             lines.append(
                 "Reason: exact-match duplicate-looking expense debits remain unresolved. They are included in "
                 "the recorded-spending totals and must be reviewed manually before using those totals in a surplus estimate."
@@ -770,6 +791,10 @@ def _deterministic_spending_report(
             lines.append(
                 "Reason: no recorded expense debits were found for the period; missing expenses cannot safely "
                 "be treated as zero."
+            )
+        else:
+            lines.append(
+                "Reason: required income, expense-coverage, balance, liability, and goal inputs are incomplete."
             )
         lines.append(
             "Required before estimating: (1) reconcile flagged repeated rows without silently deleting data; "
@@ -793,7 +818,7 @@ def _deterministic_spending_report(
                 "period_end": end.isoformat(),
                 "currency_groups": str(len(totals)),
                 "surplus_estimate": "withheld",
-                "unresolved_duplicate_expenses": str(has_potential_duplicate_expenses).lower(),
+                "unresolved_duplicate_expenses": str(has_duplicate_expenses).lower(),
             },
         )
     if wants_budget_comparison:
@@ -904,13 +929,20 @@ def run(
         )
 
     today = date.today()
-    start = today - timedelta(days=29)
+    start, end, period_label = _expense_window(request, today)
+    period = period_label.split(" (", 1)[0]
+    window_info = {
+        "window_days": str((end - start).days + 1),
+        "period_start": start.isoformat(),
+        "period_end": end.isoformat(),
+    }
 
     # Transaction summaries and month comparisons are deterministic SQL tasks.
     # Do not let LLM prose rewrite numeric results, signs, or calendar periods.
     if _is_month_comparison_request(request):
         return _deterministic_spending_report(db, user_id, request, rag_context)
-    asks_for_data_report = _asks_for_spending_report(request)
+    asks_for_data_report = _asks_for_spending_report(request) or _asks_about_latest_csv_import(request)
+    asks_for_total = _asks_for_transaction_total(request)
     asks_for_budget_or_surplus = (
         (_explicitly_requests_budget_plan(request) or _asks_for_investable_surplus(request))
         and (
@@ -926,12 +958,20 @@ def run(
     )
     if asks_for_budget_or_surplus:
         return _deterministic_spending_report(db, user_id, request, rag_context)
-    if asks_for_data_report:
+    if asks_for_data_report and (
+        not asks_for_total
+        or re.search(r"\b(?:audit|by category|category totals|transaction count|duplicates?)\b", request, re.I)
+        or _asks_about_latest_csv_import(request)
+    ):
         return _deterministic_spending_report(db, user_id, request, rag_context)
 
     currency = (
         db.scalar(
-            select(Transaction.currency).where(Transaction.user_id == user_id).limit(1)
+            select(Transaction.currency).where(
+                Transaction.user_id == user_id,
+                Transaction.amount < 0,
+                Transaction.occurred_on.between(start, end),
+            ).order_by(Transaction.occurred_on.desc(), Transaction.id.desc()).limit(1)
         )
         or "USD"
     )
@@ -944,7 +984,7 @@ def run(
         .where(
             Transaction.user_id == user_id,
             Transaction.occurred_on >= start,
-            Transaction.occurred_on <= today,
+            Transaction.occurred_on <= end,
             Transaction.amount < 0,
             Transaction.currency == currency,
         )
@@ -959,8 +999,8 @@ def run(
         category_display.setdefault(key, display)
         by_cat[key] = by_cat.get(key, Decimal("0")) + Decimal(str(total))
 
-    # Include historical category names for intent resolution; the spending
-    # query still applies the requested 30-day reporting window.
+    # Historical category names help distinguish missing data in the selected
+    # period from a category that has never been recorded.
     historical_categories = db.scalars(
         select(Transaction.category)
         .where(Transaction.user_id == user_id, Transaction.category.is_not(None))
@@ -977,8 +1017,8 @@ def run(
     requested_category = _requested_transaction_category(request, category_catalog)
     if (
         requested_category is None
-        and _asks_for_transaction_total(request)
-        and re.search(r"\b(?:on|for)\s+[a-z]", request, re.I)
+        and asks_for_total
+        and re.search(r"\b(?:on|for)\s+(?!(?:the\s+)?(?:last|this|previous|current|prior|most recent)\b)[a-z]", request, re.I)
     ):
         reply = (
             "[AGENT: BUDGET]\n\n"
@@ -992,7 +1032,7 @@ def run(
             agent=AgentName.BUDGET_PLANNER,
             reply=reply,
             planned_steps=["resolve_single_spending_category", "request_clarification"],
-            metadata={"source": "transaction_query_clarification", "window_days": "30"},
+            metadata={"source": "transaction_query_clarification", **window_info},
         )
     if requested_category is not None:
         matching_rows = db.execute(
@@ -1006,7 +1046,7 @@ def run(
             .where(
                 Transaction.user_id == user_id,
                 Transaction.occurred_on >= start,
-                Transaction.occurred_on <= today,
+                Transaction.occurred_on <= end,
                 func.lower(func.trim(Transaction.category)) == requested_category,
                 Transaction.amount < 0,
             )
@@ -1015,7 +1055,7 @@ def run(
         requested_display = category_display.get(requested_category, requested_category.title())
         if not matching_rows:
             prose = (
-                f"I couldn't find any recorded {requested_display} expenses in the last 30 days. "
+                f"I couldn't find any recorded {requested_display} expenses in the {period}. "
                 "That is not an all-time total; older transactions or transactions filed under a different "
                 "category are outside this result. I won't estimate spending from unrelated categories."
             )
@@ -1028,10 +1068,10 @@ def run(
             return AgentResult(
                 agent=AgentName.BUDGET_PLANNER,
                 reply=reply,
-                planned_steps=["filter_transactions_30d_by_category", "report_no_matching_expenses"],
+                planned_steps=["filter_transactions_by_date_and_category", "report_no_matching_expenses"],
                 metadata={
                     "source": "transaction_aggregate_no_match",
-                    "window_days": "30",
+                    **window_info,
                     "category": requested_category,
                     "numeric_currency_groups": "0",
                 },
@@ -1042,16 +1082,16 @@ def run(
             result_currency, total = totals[0]
             prose = (
                 f"You spent {result_currency} {_format_amount(total)} on {requested_display} "
-                "in the last 30 days, based on recorded debit transactions."
+                f"in the {period}, based on recorded debit transactions."
             )
         else:
             prose = (
-                f"Your {requested_display} spending in the last 30 days is split by currency: "
+                f"Your {requested_display} spending in the {period} is split by currency: "
                 + "; ".join(f"{cur} {_format_amount(total)}" for cur, total in totals)
                 + ". These currencies are not combined."
             )
         duplicate_lines = _duplicate_warning_lines(
-            db, user_id, start, today, category=requested_category
+            db, user_id, start, end, category=requested_category
         )
         if duplicate_lines:
             prose += "\n\n" + "\n".join(duplicate_lines)
@@ -1064,24 +1104,36 @@ def run(
         return AgentResult(
             agent=AgentName.BUDGET_PLANNER,
             reply=reply,
-            planned_steps=["filter_transactions_30d_by_category", "sum_category_amounts"],
+            planned_steps=["filter_transactions_by_date_and_category", "sum_category_amounts"],
             metadata={
                 "source": "transaction_aggregate",
-                "window_days": "30",
+                **window_info,
                 "category": requested_category,
                 "numeric_currency_groups": str(len(totals)),
             },
         )
+
+    # Unqualified totals and mixed-currency ledgers need a complete breakdown.
+    # Never let the model report only the first currency as the account total.
+    if asks_for_total or asks_for_data_report or db.scalar(
+        select(Transaction.id).where(
+            Transaction.user_id == user_id,
+            Transaction.occurred_on.between(start, end),
+            Transaction.amount < 0,
+            Transaction.currency != currency,
+        ).limit(1)
+    ):
+        return _deterministic_spending_report(db, user_id, request, rag_context)
 
     total_flow = sum(by_cat.values(), start=Decimal("0"))
     top = sorted(by_cat.items(), key=lambda x: abs(x[1]), reverse=True)[:8]
     lines = [f"- {category_display.get(k, k)}: {v} {currency}" for k, v in top]
 
     if not lines:
-        data_summary = "No transactions found in the last 30 days."
+        data_summary = f"No recorded expenses found in the {period}."
     else:
-        data_summary = "Last 30 days by category:\n" + "\n".join(lines)
-        data_summary += f"\nNet total: {total_flow} {currency}"
+        data_summary = f"Recorded expenses for the {period} by category:\n" + "\n".join(lines)
+        data_summary += f"\nTotal expenses: {total_flow} {currency}"
 
     mom = category_delta_vs_prior_month(db, user_id)
     if mom:
@@ -1104,7 +1156,7 @@ def run(
             f"Using your stated monthly income of {income:,.2f} {budget_currency}, "
             f"a simple 50/30/20 split gives roughly {needs:,.2f} for essentials, "
             f"{wants:,.2f} for flexible spending, and {savings:,.2f} for savings or debt payoff.\n\n"
-            "I don't have transaction history yet, so import CSV from Settings or add expenses "
+            f"I don't see recorded expenses for the {period}, so import CSV from Settings or add expenses "
             "when you can — then I can compare actual spending to these caps category by category.\n\n"
             '{"intent":"budget_plan","steps":["Set caps from income split","Import transactions","Review categories weekly"],'
             '"tools_needed":["list_transactions","set_budget"],"notes":"income-based plan; no transaction data"}'
@@ -1143,7 +1195,7 @@ def run(
                 return _income_budget_reply()
             return (
                 "[AGENT: BUDGET]\n\n"
-                "I don't see any transactions in the last 30 days yet. "
+                f"I don't see any recorded expenses in the {period}. "
                 "Share your monthly income or complete onboarding, and import CSV from Settings "
                 "so I can analyze real spending.\n\n"
                 '{"intent":"budget_plan","steps":["Import or add transactions","Review categories","Set weekly caps"],'
@@ -1153,7 +1205,7 @@ def run(
         mom_block = f"\n\n{mom}" if mom else ""
         return (
             "[AGENT: BUDGET]\n\n"
-            f"Here is your actual spending picture for the last 30 days (net {total_flow} {currency}):\n"
+            f"Recorded expenses for the {period} total {total_flow} {currency}:\n"
             f"{top_lines}{mom_block}\n\n"
             "Focus cuts on the largest absolute categories first, then set a weekly cap on the top variable line "
             "and move a fixed amount to savings on payday.\n\n"
@@ -1162,9 +1214,13 @@ def run(
         )
 
     source = "db_aggregate_fallback"
-    # Empty transaction history already has a deterministic fallback; avoid
-    # invoking local generation when there is no transaction data to explain.
-    if lines and settings.finmate_use_llm and llm_available():
+    # General coaching can still help a new user. Requests for recorded
+    # figures and investable surplus need evidence even if a model is available.
+    needs_records = (
+        asks_for_total or asks_for_data_report or _asks_for_investable_surplus(request)
+        or bool(re.search(r"\b(?:spent|transactions?|balance|how much|actual expenses)\b", request, re.I))
+    )
+    if settings.finmate_use_llm and (lines or not needs_records) and llm_available():
         enriched_message = (
             f"{message}\n\n"
             f"[User financial data]\n{data_summary}{rag_block}"
@@ -1175,6 +1231,8 @@ def run(
                     enriched_message
                     + "\n\nThis is the BUDGET specialist flow. Start with exactly [AGENT: BUDGET]. "
                     "Treat the financial data above as authoritative. Do not invent or recalculate absent values. "
+                    "When there is no expense history, explain a budgeting method and ask for missing inputs. "
+                    "Never treat missing expenses as zero. "
                     "When the question asks for arithmetic, calculate only from the stated figures.",
                     json_tools_fallback=["list_transactions", "set_budget"],
                 )
@@ -1187,7 +1245,7 @@ def run(
         source = "db_aggregates"
 
     agent_meta: dict[str, str] = {
-        "window_days": "30",
+        **window_info,
         "categories_found": str(len(by_cat)),
         "source": source,
     }
@@ -1197,6 +1255,7 @@ def run(
     return AgentResult(
         agent=AgentName.BUDGET_PLANNER,
         reply=reply,
-        planned_steps=["load_transactions_30d", "aggregate_by_category", "mom_insights", "retrieve_rag", "finmate_generate"],
+        planned_steps=["load_transactions", "aggregate_by_category", "mom_insights", "retrieve_rag"]
+        + (["finmate_generate"] if source == "llm_with_db_context" else []),
         metadata=agent_meta,
     )
