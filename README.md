@@ -17,11 +17,11 @@ Multi-agent personal finance assistant: **FastAPI + PostgreSQL** backend, **Reac
 - **Onboarding** — income, goals, risk, location stored as retrievable memory
 - **Transactions** — CRUD, monthly summaries, flexible bank/export CSV import with an in-chat preview
 - **Chat** — routes to Budget Planner, Investment Analyser, or Invoice Generator
-- **Budget** — 30-day aggregates, month-over-month spending insights
+- **Budget** — recent, calendar-month and all-time spending by currency, with receipt context and optional expense confirmation
 - **Investment** — ticker/company detection, Yahoo Finance data, portfolio grounding, risk-based allocation
 - **Invoice** — chat-created drafts with PDF/CSV exports; PDF/image/invoice-CSV parsing; editable Invoice Studio; saved upload context for follow-up questions; receipt total/tax reconciliation warnings
 - **Memory (RAG)** — PostgreSQL + sentence-transformer similarity search (not Chroma/pgvector)
-- **UI** — login/register, chat, conversation sidebar, settings, invoice workflows
+- **UI** — login/register, chat with background replies and failed draft recovery, conversation sidebar, settings, invoice workflows
 - **Chat import/export** — invoice/document and CSV import plus transaction/conversation export
 
 ## Architecture

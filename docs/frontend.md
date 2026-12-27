@@ -40,6 +40,8 @@ The chat interface is responsible for:
 
 The backend response contains machine-readable agent tags and a JSON metadata tail. The API strips those protocol lines while preserving paragraphs, headings, and one-row-per-line portfolio output. Conversation history is ordered deterministically; existing rows with identical timestamps are displayed with the user turn first.
 
+A prompt appears in **Recent chats** as soon as it is sent. Switch chats or open Settings while it runs. The sidebar shows **Replying…** and then **Reply ready** for a background response. Open a failed turn to recover the draft. Pending turns live in memory in the current tab. A refresh or sign-out clears that temporary state. The server saves both messages together when the reply succeeds.
+
 ## 5. Settings
 
 Use the sidebar in chat to open a tool. On small screens, open the menu at the top left. The chat header also links directly to Invoice Studio. Settings keeps the editor mounted while moving between sections. Leaving Settings discards unsaved edits.
@@ -51,7 +53,7 @@ Use the sidebar in chat to open a tool. On small screens, open the menu at the t
 | `/settings#portfolio` | Add purchases, refresh prices and remove holdings. Additional purchases update weighted average cost. Aggregate valuation and profit require a common currency and a price for every holding. |
 | `/settings#invoices` | Create, import and edit invoices. Export a PDF or CSV and download a sample PDF. |
 
-The welcome screen offers editable prompts. Selecting a prompt fills in the composer and selects the specialist. Press Send to submit it. New chats and switching conversations reset routing to Auto. A delayed answer stays in the conversation that requested it.
+The welcome screen offers editable prompts. Selecting a prompt fills in the composer and selects the specialist. Press Send to submit it. New chats start in Auto. Returning to a pending turn restores the specialist used for that prompt.
 
 The [welcome illustration](../frontend/src/valley.webp) and DM Sans font ship with the app. See the [illustration notes](illustration.md) for the original prompt.
 
@@ -126,6 +128,12 @@ PDF or CSV export
 ```
 
 An invoice imported from the chat composer is saved as a user-side message through `POST /api/conversations/{session_id}/invoice-imports`. The chat history displays the filename, extraction confidence, vendor/total when available, expandable line items, and any OCR/reconciliation warnings. The saved structured result and warning text survive conversation reloads; the original PDF/image bytes are not retained in chat history. The composer is disabled while parsing and saving, and a successful import is represented by the attachment bubble rather than a floating success line.
+
+### Recording a purchase
+
+Use **Save as expense** on a receipt you paid. Review the purchase date, category, amount including tax, and currency. **Confirm expense** saves one debit. FinMate warns if a debit with the same date, amount and currency already exists. Use **Save separate purchase** only for a different purchase. The receipt retains its original extraction, and its saved status appears after reopening the chat.
+
+“How much have I spent on foods recently?” covers saved food, dining, grocery and related expenses in the last 30 days. The answer can also explain the latest receipt in this chat. Uploading a receipt alone leaves spending unchanged. For a receipt dated 28/11/25, ask “How much did I spend on food in November 2025?” after saving it. “How much have I spent in total?” also shows all-time spending if there are older expenses. Currencies stay separate.
 
 ## 10. Session renewal
 
