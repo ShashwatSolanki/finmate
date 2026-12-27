@@ -347,7 +347,8 @@ class DataBackedAgentTests(unittest.TestCase):
 
         generic_plan.assert_not_called()
         self.assertEqual(result.metadata["source"], "market_source_audit_unverified")
-        self.assertIn("does not include a ticker", result.reply)
+        self.assertIn("provenance is UNVERIFIED", result.reply)
+        self.assertIn("does not include a ticker or raw quote record", result.reply)
         self.assertNotIn("60/30/10", result.reply)
         self.assertIn("not substituted a fresh quote", result.reply.lower())
         self.assertIn("not generated a buy/sell recommendation", result.reply.lower())
