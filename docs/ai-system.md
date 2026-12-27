@@ -55,6 +55,10 @@ The loader:
 
 The adapter is optional. When model loading or generation fails, deterministic specialist logic remains available.
 
+The bundled adapter resolves relative to the backend package. Concurrent chats share one model load. CPU inference preserves the checkpoint precision. If `HF_HUB_CACHE` is unset and the base model already exists under `TRANSFORMERS_CACHE`, the loader reuses that copy for the weights and tokenizer. The embedding model also checks this cache unless it has its own override.
+
+Use the versions in `backend/requirements.txt`. The older combination of Transformers 4.57.6 and CPU PyTorch 2.12.1 can terminate the Windows process while loading weights. FinMate skips generation on that combination and logs the required update. From the backend directory, run `.venv\Scripts\python.exe -m pip install -r requirements.txt` and restart the backend after updating.
+
 ## 4. Training assets
 
 Training-related material lives under:

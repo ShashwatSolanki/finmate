@@ -6,6 +6,7 @@ from functools import lru_cache
 import os
 
 from app.config import settings
+from app.ml.cache import legacy_cache_dir
 
 
 @lru_cache(maxsize=1)
@@ -17,7 +18,8 @@ def get_sentence_model():
 
     from sentence_transformers import SentenceTransformer
 
-    return SentenceTransformer(settings.embedding_model_name, backend="torch")
+    cache = os.environ.get("SENTENCE_TRANSFORMERS_HOME") or legacy_cache_dir(settings.embedding_model_name)
+    return SentenceTransformer(settings.embedding_model_name, backend="torch", cache_folder=cache)
 
 
 def encode_texts(texts: list[str]):

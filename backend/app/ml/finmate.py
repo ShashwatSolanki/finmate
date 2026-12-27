@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 
 from app.config import settings
+from app.ml.cache import legacy_cache_dir
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +63,7 @@ SYSTEM_EXTRA_INVESTMENT = (
 
 def _resolve_lora_root() -> Path:
     raw = (settings.finmate_lora_path or "").strip()
-    if not raw:
+    if not raw or raw == "app/ml/finmate-lora":
         return Path(__file__).resolve().parent / "finmate-lora"
     p = Path(raw)
     if not p.is_absolute():
@@ -95,17 +98,35 @@ def _read_base_model_name(adapter_dir: Path) -> str:
     return "Qwen/Qwen2.5-1.5B-Instruct"
 
 
-@lru_cache(maxsize=1)
+_model_lock = Lock()
+
+
 def _load_model():
+    # Two chats may start simultaneously. lru_cache alone allows concurrent
+    # cache misses to allocate a full copy of the model for each request.
+    with _model_lock:
+        return _cached_model()
+
+
+@lru_cache(maxsize=1)
+def _cached_model():
     import torch
     from peft import PeftModel
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoModelForCausalLM, AutoTokenizer, __version__ as transformers_version
+
+    if os.name == "nt" and transformers_version == "4.57.6" and torch.__version__ == "2.12.1+cpu":
+        # This legacy combination can terminate the Windows process in native
+        # tensor storage before Python can catch a model-loading exception.
+        logger.error("Update the backend environment from requirements.txt before loading FinMate on Windows.")
+        raise RuntimeError("Incompatible Windows model runtime. Install backend/requirements.txt.")
 
     root = _resolve_lora_root()
     adapter_dir = _find_adapter_dir(root)
     base_name = _read_base_model_name(adapter_dir)
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    dtype = torch.float16 if device == "cuda" else torch.float32
+    # Keep the checkpoint dtype on CPU instead of expanding every weight to float32.
+    dtype = torch.float16 if device == "cuda" else "auto"
+    cache = legacy_cache_dir(base_name)
 
     logger.info("Loading FinMate LoRA: base=%s adapter=%s device=%s", base_name, adapter_dir, device)
 
@@ -113,11 +134,12 @@ def _load_model():
         base_name,
         device_map="auto" if device == "cuda" else None,
         dtype=dtype,
+        cache_dir=cache,
     )
     if device == "cpu":
         base = base.to(device)
 
-    tokenizer = AutoTokenizer.from_pretrained(base_name)
+    tokenizer = AutoTokenizer.from_pretrained(base_name, cache_dir=cache)
     tokenizer.pad_token = tokenizer.eos_token
 
     model = PeftModel.from_pretrained(base, str(adapter_dir))
@@ -558,4 +580,5 @@ def generate(
 
 
 def clear_model_cache() -> None:
-    _load_model.cache_clear()
+    with _model_lock:
+        _cached_model.cache_clear()
