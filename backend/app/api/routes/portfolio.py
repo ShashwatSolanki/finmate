@@ -1,8 +1,8 @@
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -14,10 +14,11 @@ router = APIRouter()
 
 
 class HoldingCreate(BaseModel):
-    symbol: str = Field(..., min_length=1, max_length=16)
-    quantity: Decimal = Field(..., gt=0)
-    average_cost: Decimal = Field(..., gt=0)
-    currency: str = Field(default="USD", min_length=1, max_length=8)
+    model_config = ConfigDict(str_strip_whitespace=True, str_to_upper=True)
+    symbol: str = Field(max_length=16, pattern=r"^\^?[A-Za-z0-9]+(?:[.&=-][A-Za-z0-9]+)*$")
+    quantity: Decimal = Field(gt=0, max_digits=18, decimal_places=8)
+    average_cost: Decimal = Field(gt=0, max_digits=18, decimal_places=4)
+    currency: str = Field(default="USD", pattern=r"^[A-Za-z]{3,8}$")
 
 
 class HoldingResponse(BaseModel):
@@ -62,6 +63,8 @@ def create_holding(
         )
     )
     if existing:
+        if existing.quantity + body.quantity >= Decimal("10000000000"):
+            raise HTTPException(status_code=422, detail="Combined holding quantity exceeds the supported range.")
         if existing.currency.upper() != body.currency.upper():
             raise HTTPException(
                 status_code=400,
@@ -123,10 +126,17 @@ def portfolio_summary(
         try:
             ticker = get_ticker(holding.symbol)
             info = ticker.info or {}
-            raw = info.get("currentPrice") or info.get("regularMarketPrice")
-            quote_currency = str(info.get("currency") or "").upper()
-            if raw is not None and quote_currency == holding.currency.upper():
-                last_price = Decimal(str(raw))
+            quote_currency = str(info.get("currency") or "").strip().upper()
+            quote_symbol = str(info.get("symbol") or holding.symbol).strip().upper()
+            if quote_currency == holding.currency.upper() and quote_symbol == holding.symbol.upper():
+                for field in ("currentPrice", "regularMarketPrice"):
+                    try:
+                        price = Decimal(str(info.get(field)))
+                    except InvalidOperation:
+                        continue
+                    if price.is_finite() and -12 <= price.adjusted() <= 14 and price > 0:
+                        last_price = price
+                        break
         except Exception:
             last_price = None
         market_value = holding.quantity * last_price if last_price is not None else None
