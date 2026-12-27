@@ -6,7 +6,7 @@ import logging
 from uuid import UUID
 
 import numpy as np
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.db.models import MemoryChunk
@@ -22,18 +22,27 @@ def rank_memory(
     query: str,
     limit: int = 5,
     min_similarity: float = 0.22,
+    *,
+    chat_context: bool = False,
 ) -> list[tuple[str, float]]:
     """Return ranked memory text and cosine score without changing search_memory's API."""
     q = query.strip()
     if not q or limit <= 0:
         return []
 
-    rows = db.scalars(
-        select(MemoryChunk)
-        .where(MemoryChunk.user_id == user_id)
-        .order_by(MemoryChunk.created_at.desc())
-        .limit(200)
-    ).all()
+    query_rows = select(MemoryChunk).where(
+        MemoryChunk.user_id == user_id,
+        or_(MemoryChunk.source.is_(None), MemoryChunk.source != "transaction_csv_import_fingerprint"),
+    )
+    if chat_context:
+        # The latest onboarding record and active attachments are supplied
+        # separately. Older copies should not compete with current data.
+        query_rows = query_rows.where(
+            or_(MemoryChunk.source.is_(None), MemoryChunk.source != "onboarding"),
+            ~MemoryChunk.content.startswith("User: Uploaded invoice file:"),
+            ~MemoryChunk.content.startswith("User: Imported transactions CSV file:"),
+        )
+    rows = db.scalars(query_rows.order_by(MemoryChunk.created_at.desc(), MemoryChunk.id.desc()).limit(200)).all()
     if not rows:
         return []
 
@@ -77,6 +86,8 @@ def search_memory(
     query: str,
     k: int = 5,
     min_similarity: float = 0.22,
+    *,
+    chat_context: bool = False,
 ) -> list[str]:
     """
     Retrieve top-k chunks by cosine similarity to the query.
@@ -84,5 +95,7 @@ def search_memory(
     """
     if not query.strip() or k <= 0:
         return []
-    ranked = rank_memory(db, user_id, query, limit=k, min_similarity=min_similarity)
+    ranked = rank_memory(
+        db, user_id, query, limit=k, min_similarity=min_similarity, chat_context=chat_context
+    )
     return [text for text, _score in ranked]

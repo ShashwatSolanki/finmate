@@ -4,18 +4,19 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field
-from sqlalchemy import case, select
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import and_, case, select
 from sqlalchemy.orm import Session
 
 from app.agents.agentic_orchestrator import build_plan
 from app.agents.orchestrator import run_turn
 from app.agents.types import AgentName
 from app.api.deps import get_current_user
+from app.api.routes.conversations import _session_for_user, _title_from_message
 from app.db.models import ChatMessage, ChatSession, MemoryChunk, User
 from app.db.session import get_db
 from app.config import settings
-from app.rag.memory_store import add_memory, search_memory
+from app.rag.memory_store import search_memory
 
 router = APIRouter()
 
@@ -25,6 +26,13 @@ class ChatRequest(BaseModel):
     """Force a specialist, or leave null for hybrid auto-routing."""
     agent: AgentName | None = None
     session_id: uuid.UUID | None = None
+
+    @field_validator("message")
+    @classmethod
+    def require_content(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Please enter a message.")
+        return value.strip()
 
 
 class ChatResponse(BaseModel):
@@ -130,26 +138,57 @@ def _enforce_reply_contract(reply: str, agent: AgentName) -> str:
     return f"{tag}\n\n{prose}\n\n{json_line}"
 
 
-def _build_recent_context(db: Session, user_id, turns: int = 3) -> str | None:
-    rows = db.scalars(
-        select(MemoryChunk)
-        .where(MemoryChunk.user_id == user_id, MemoryChunk.source == "chat")
-        .order_by(
-            MemoryChunk.created_at.desc(),
-            # Reverse tie order so the later assistant message follows its user turn
-            # after this newest-first result is reversed for the prompt.
-            case((MemoryChunk.content.like("Assistant (%"), 0), else_=1),
-            MemoryChunk.id.desc(),
-        )
-        .limit(max(6, turns * 4))
-    ).all()
-    if not rows:
+def _build_recent_context(
+    db: Session, user_id: uuid.UUID, turns: int = 3, *, session_id: uuid.UUID | None = None
+) -> str | None:
+    if turns <= 0:
         return None
-    ordered = list(reversed(rows))
-    recent = [r.content.strip() for r in ordered if r.content.strip()][-(turns * 2) :]
-    if not recent:
-        return None
-    return "\n".join(recent)[:3000]
+    if session_id is None:
+        # Standalone memory evaluation helpers operate without a chat session.
+        rows = db.scalars(
+            select(MemoryChunk)
+            .where(MemoryChunk.user_id == user_id, MemoryChunk.source == "chat")
+            .order_by(
+                MemoryChunk.created_at.desc(),
+                case((MemoryChunk.content.like("Assistant (%"), 0), else_=1),
+                MemoryChunk.id.desc(),
+            )
+            .limit(turns * 2)
+        ).all()
+        recent = [r.content.strip() for r in rows[:turns * 2] if r.content.strip()]
+    else:
+        # Import endpoints write their attachment summary and message at the
+        # same instant. Include those fields without re-parsing uploaded files.
+        history = db.execute(
+            select(ChatMessage.role, ChatMessage.agent, ChatMessage.content, MemoryChunk.content)
+            .join(ChatSession, ChatSession.id == ChatMessage.session_id)
+            .outerjoin(MemoryChunk, and_(
+                ChatMessage.metadata_["source"].as_string().in_(("invoice_import", "transaction_csv_import")),
+                MemoryChunk.user_id == user_id,
+                MemoryChunk.source == "chat",
+                MemoryChunk.created_at == ChatMessage.created_at,
+            ))
+            .where(ChatSession.user_id == user_id, ChatMessage.session_id == session_id)
+            .order_by(
+                ChatMessage.created_at.desc(),
+                case((ChatMessage.role == "assistant", 0), else_=1),
+                ChatMessage.id.desc(),
+            )
+            .limit(turns * 2)
+        ).all()
+        recent = [
+            summary or (f"User: {content}" if role == "user" else f"Assistant ({agent}): {content}")
+            for role, agent, content, summary in history
+        ]
+    # Keep the newest material when a long turn exhausts the context budget.
+    chunks: list[str] = []
+    remaining = 3000
+    for entry in recent:
+        if remaining <= 0:
+            break
+        chunks.append(entry[:remaining])
+        remaining -= len(entry) + 1
+    return "\n".join(reversed(chunks)) or None
 
 
 def _latest_onboarding_context(db: Session, user_id) -> str | None:
@@ -189,35 +228,14 @@ def _is_high_signal_user_message(text: str) -> bool:
     return has_digit or any(term in t for term in finance_terms)
 
 
-def _latest_assistant_agent(db: Session, user_id) -> AgentName | None:
-    rows = db.scalars(
-        select(MemoryChunk)
-        .where(MemoryChunk.user_id == user_id, MemoryChunk.source == "chat")
-        .order_by(
-            MemoryChunk.created_at.desc(),
-            case((MemoryChunk.content.like("Assistant (%"), 0), else_=1),
-            MemoryChunk.id.desc(),
-        )
-        .limit(12)
-    ).all()
-    for row in rows:
-        text = row.content or ""
-        if "Assistant (investment_analyser):" in text:
-            return AgentName.INVESTMENT_ANALYSER
-        if "Assistant (invoice_generator):" in text:
-            return AgentName.INVOICE_GENERATOR
-        if "Assistant (budget_planner):" in text:
-            return AgentName.BUDGET_PLANNER
-    return None
-
-
-def _followup_agent_override(db: Session, user_id, message: str) -> AgentName | None:
+def _followup_agent_override(
+    db: Session, user_id: uuid.UUID, message: str, session_id: uuid.UUID | None = None
+) -> AgentName | None:
     """
     Keep conversations coherent across short follow-up turns.
     If user was in investment flow, do not bounce to budget for ambiguous follow-ups.
     """
-    last_agent = _latest_assistant_agent(db, user_id)
-    if last_agent is None:
+    if session_id is None:
         return None
 
     # Explicit multi-domain requests must reach the agentic planner instead of
@@ -235,6 +253,14 @@ def _followup_agent_override(db: Session, user_id, message: str) -> AgentName | 
     if not t:
         return None
 
+    last_agent = db.scalar(
+        select(ChatMessage.agent)
+        .join(ChatSession)
+        .where(ChatSession.user_id == user_id, ChatMessage.session_id == session_id,
+               ChatMessage.role == "assistant")
+        .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
+        .limit(1)
+    )
     if last_agent == AgentName.INVESTMENT_ANALYSER:
         investish = bool(
             re.search(
@@ -260,26 +286,6 @@ def _should_store_assistant_reply(reply: str) -> bool:
         "cannot provide",
     )
     return not any(m in s for m in generic_markers)
-
-
-def _title_from_message(text: str) -> str:
-    cleaned = re.sub(r"\s+", " ", text.strip())
-    if not cleaned:
-        return "New chat"
-    return cleaned[:60] + ("…" if len(cleaned) > 60 else "")
-
-
-def _get_or_create_session(db: Session, user_id: uuid.UUID, session_id: uuid.UUID | None, message: str) -> ChatSession:
-    if session_id is not None:
-        row = db.scalar(
-            select(ChatSession).where(ChatSession.id == session_id, ChatSession.user_id == user_id)
-        )
-        if row:
-            return row
-    row = ChatSession(user_id=user_id, title=_title_from_message(message))
-    db.add(row)
-    db.flush()
-    return row
 
 
 def _clean_assistant_display(reply: str) -> str:
@@ -320,23 +326,30 @@ def chat_message(
     db: Session = Depends(get_db),
     current: User = Depends(get_current_user),
 ) -> ChatResponse:
+    session = _session_for_user(db, current.id, body.session_id) if body.session_id else None
+    # The request-scoped DB session carries the validated conversation identity
+    # through multi-agent calls, including invoice/CSV attachment lookups.
+    db.info["chat_session_id"] = body.session_id
     ctx_docs = (
-        search_memory(db, current.id, body.message, k=5, min_similarity=0.22)
+        search_memory(db, current.id, body.message, k=5, min_similarity=0.22, chat_context=True)
         if settings.finmate_use_rag
         else []
     )
-    recent_context = _build_recent_context(db, current.id, turns=3)
+    recent_context = (
+        _build_recent_context(db, current.id, turns=3, session_id=body.session_id)
+        if body.session_id else None
+    )
     onboarding_context = _latest_onboarding_context(db, current.id)
     rag = "\n---\n".join(ctx_docs) if ctx_docs else ""
-    merged_context = "\n\n[Recent conversation]\n" + recent_context if recent_context else ""
-    if onboarding_context:
-        merged_context = (merged_context + "\n\n[User onboarding profile]\n" + onboarding_context).strip()
+    merged_context = "[User onboarding profile]\n" + onboarding_context if onboarding_context else ""
+    if recent_context:
+        merged_context = (merged_context + "\n\n[Recent conversation]\n" + recent_context).strip()
     if rag:
         merged_context = (merged_context + "\n\n[Retrieved memory]\n" + rag).strip()
 
     chosen_agent = body.agent
     if chosen_agent is None:
-        chosen_agent = _followup_agent_override(db, current.id, body.message)
+        chosen_agent = _followup_agent_override(db, current.id, body.message, body.session_id)
 
     result = run_turn(
         current.id,
@@ -358,38 +371,37 @@ def chat_message(
                 meta[key] = str(value)
 
     meta["rag_chunks_used"] = str(len(ctx_docs))
-    meta["recent_turns_injected"] = "3" if recent_context else "0"
+    meta["recent_turns_injected"] = str(min(3, len(re.findall(r"(?m)^User: ", recent_context or ""))))
     meta["onboarding_injected"] = "true" if onboarding_context else "false"
     if chosen_agent is not None and body.agent is None:
         meta["followup_agent_override"] = chosen_agent.value
 
-    try:
-        if _is_high_signal_user_message(body.message):
-            add_memory(db, current.id, f"User: {body.message[:4000]}", source="chat")
-            meta["user_memory_stored"] = "true"
-        else:
-            meta["user_memory_stored"] = "false"
-
-        if _should_store_assistant_reply(result.reply):
-            add_memory(
-                db,
-                current.id,
-                f"Assistant ({result.agent.value}): {result.reply[:3500]}",
-                source="chat",
-            )
-            meta["assistant_memory_stored"] = "true"
-        else:
-            meta["assistant_memory_stored"] = "false"
-    except Exception:
-        # Chat response still returned if memory indexing fails
-        meta["memory_persisted"] = "false"
-    else:
-        meta["memory_persisted"] = "true"
-
-    session = _get_or_create_session(db, current.id, body.session_id, body.message)
+    if session is None:
+        session = ChatSession(user_id=current.id, title=_title_from_message(body.message))
+        db.add(session)
+        db.flush()
     # Explicit timestamps prevent PostgreSQL's transaction-stable now() default
     # from giving the user message and its reply identical timestamps.
     turn_time = datetime.now(timezone.utc)
+    reply_time = turn_time + timedelta(microseconds=1)
+    display_reply = _clean_assistant_display(result.reply)
+    store_user = _is_high_signal_user_message(body.message)
+    store_assistant = _should_store_assistant_reply(result.reply)
+    # Keep the chat and memory writes in one transaction. A failed memory write
+    # rolls back just the savepoint so the actual conversation can still be saved.
+    try:
+        with db.begin_nested():
+            if store_user:
+                db.add(MemoryChunk(user_id=current.id, content=f"User: {body.message[:4000]}",
+                                   source="chat", created_at=turn_time))
+            if store_assistant:
+                db.add(MemoryChunk(user_id=current.id, source="chat", created_at=reply_time,
+                                   content=f"Assistant ({result.agent.value}): {display_reply[:3500]}"))
+    except Exception:
+        store_user = store_assistant = False
+    meta["user_memory_stored"] = str(store_user).lower()
+    meta["assistant_memory_stored"] = str(store_assistant).lower()
+    meta["memory_persisted"] = str(store_user or store_assistant).lower()
     db.add(
         ChatMessage(
             session_id=session.id,
@@ -398,7 +410,6 @@ def chat_message(
             created_at=turn_time,
         )
     )
-    display_reply = _clean_assistant_display(result.reply)
     db.add(
         ChatMessage(
             session_id=session.id,
@@ -406,7 +417,7 @@ def chat_message(
             content=display_reply,
             agent=result.agent.value,
             metadata_=meta,
-            created_at=turn_time + timedelta(microseconds=1),
+            created_at=reply_time,
         )
     )
     if session.title == "New chat" or not session.title.strip():

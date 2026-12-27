@@ -10,6 +10,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.agents.text_utils import strip_specialist_observations
 from app.agents.ticker_utils import extract_ticker_candidates, has_investment_signal, pick_validated_tickers
 from app.agents.types import AgentName, AgentResult
 from app.db.models import InvestmentHolding
@@ -52,13 +53,7 @@ def _extract_location_from_context(ctx: str | None) -> str | None:
 
 def _extract_original_request(message: str) -> str:
     """Return the user's request without agentic observation metadata."""
-    marker = "\n\n[Verified specialist observations]"
-    if marker in message:
-        return message.split(marker, 1)[0].strip()
-    marker = "\n\nPrior verified specialist observations."
-    if marker in message:
-        return message.split(marker, 1)[0].strip()
-    return message.strip()
+    return strip_specialist_observations(message)
 
 
 def _extract_lump_sum(message: str) -> Decimal | None:
@@ -751,7 +746,7 @@ def run(
                     + "\n\nProvenance limitation: the recent FinMate snapshot records the ticker, trading-session date, "
                     "close, and (where present) 20-day SMA, but this audit context does not retain the raw provider "
                     "response or request identifier. These are market-price figures, not recorded transactions, "
-                    "and no INR conversion has been assumed. No buy/sell recommendation was generated."
+                    "and no INR conversion has been assumed. No purchase or sale advice was generated."
                 )
                 return AgentResult(
                     agent=AgentName.INVESTMENT_ANALYSER,

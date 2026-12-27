@@ -2,6 +2,10 @@ import pytesseract
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# Mock Google tokens are a local convenience only. Real deployments must use
+# Google Identity Services and a verified ID token for the configured client ID.
+LOCAL_AUTH_ENVIRONMENTS = frozenset({"development", "dev", "local", "test", "testing"})
+
 
 class Settings(BaseSettings):
     hf_home: str = "D:\\hf_cache"
@@ -89,6 +93,10 @@ class Settings(BaseSettings):
                 raise ValueError(f"CORS_ORIGINS must contain only explicit HTTPS origins in {target}")
             if self.auth_allow_mock_google:
                 raise ValueError(f"AUTH_ALLOW_MOCK_GOOGLE must be false in {target}")
+        elif self.auth_allow_mock_google and environment not in LOCAL_AUTH_ENVIRONMENTS:
+            raise ValueError(
+                "AUTH_ALLOW_MOCK_GOOGLE is only allowed in local/test environments"
+            )
         return self
 
 

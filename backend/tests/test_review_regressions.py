@@ -75,10 +75,23 @@ def test_monthly_summary_counts_only_expenses_and_respects_currency() -> None:
     engine.dispose()
 
 
-def test_google_mock_tokens_are_not_accepted_outside_test_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_google_mock_tokens_require_explicit_local_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    credential = "mock-google-token:dev@example.com:dev-sub:Dev User"
+
     monkeypatch.setattr(settings, "app_env", "development")
-    monkeypatch.setattr(settings, "auth_allow_mock_google", True)
+    monkeypatch.setattr(settings, "auth_allow_mock_google", False)
     monkeypatch.setattr(settings, "google_client_id", None)
-    with pytest.raises(HTTPException) as error:
-        _verify_google_credential("mock-google-token:attacker@example.com:fake-sub")
-    assert error.value.status_code == 503
+    with pytest.raises(HTTPException) as disabled:
+        _verify_google_credential(credential)
+    assert disabled.value.status_code == 401
+
+    monkeypatch.setattr(settings, "auth_allow_mock_google", True)
+    claims = _verify_google_credential(credential)
+    assert claims["email"] == "dev@example.com"
+    assert claims["sub"] == "dev-sub"
+
+    for deployed_environment in ("staging", "production", "qa"):
+        monkeypatch.setattr(settings, "app_env", deployed_environment)
+        with pytest.raises(HTTPException) as rejected:
+            _verify_google_credential(credential)
+        assert rejected.value.status_code == 401

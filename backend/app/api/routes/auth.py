@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
-from app.config import settings
+from app.config import LOCAL_AUTH_ENVIRONMENTS, settings
 from app.db.models import (
     EmailVerificationToken,
     OAuthAccount,
@@ -478,9 +478,17 @@ def logout(body: RefreshTokenBody, db: Session = Depends(get_db)) -> MessageOut:
     return MessageOut(message="Logged out successfully", success=True)
 
 
+def _mock_google_enabled() -> bool:
+    """Mock sign-in is opt-in and can never be active in a deployed environment."""
+    return (
+        settings.auth_allow_mock_google
+        and settings.app_env.lower() in LOCAL_AUTH_ENVIRONMENTS
+    )
+
+
 def _verify_google_credential(credential: str) -> dict:
     """Verify a Google ID token and its intended audience before trusting claims."""
-    if settings.app_env.lower() == "test" and settings.auth_allow_mock_google:
+    if _mock_google_enabled():
         if credential.startswith(("mock-google-token:", "test-google:")):
             parts = credential.split(":")
             if len(parts) < 3 or "@" not in parts[1] or not parts[2].strip():
@@ -494,10 +502,23 @@ def _verify_google_credential(credential: str) -> dict:
                 "iss": "https://accounts.google.com",
             }
 
+    if credential.startswith(("mock-google-token:", "test-google:")):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=(
+                "Mock Google sign-in is disabled on this API. Set matching GOOGLE_CLIENT_ID "
+                "and VITE_GOOGLE_CLIENT_ID values, or enable AUTH_ALLOW_MOCK_GOOGLE in local development."
+            ),
+        )
+
     if not settings.google_client_id:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Google sign-in is not configured",
+            detail=(
+                "Google sign-in is not configured. Set GOOGLE_CLIENT_ID on the API and "
+                "VITE_GOOGLE_CLIENT_ID on the frontend, or enable AUTH_ALLOW_MOCK_GOOGLE "
+                "for local development."
+            ),
         )
     try:
         response = httpx.get(
@@ -544,6 +565,9 @@ def google_auth(body: GoogleAuthBody, request: Request, db: Session = Depends(ge
 
     # 1. Check if user exists with this Google ID
     user = db.query(User).filter(User.google_id == google_sub).first()
+    if user and getattr(user, "auth_provider", "local") != "google":
+        user.auth_provider = "google"
+        db.commit()
 
     # 2. Check if user exists by email (Account Linking by email)
     if not user:
@@ -551,6 +575,7 @@ def google_auth(body: GoogleAuthBody, request: Request, db: Session = Depends(ge
         if user:
             # Link Google account to existing user
             user.google_id = google_sub
+            user.auth_provider = "google"
             user.is_verified = True
             db.commit()
 
@@ -616,6 +641,7 @@ def link_google_account(
         )
 
     current_user.google_id = google_sub
+    current_user.auth_provider = "google"
     # Add or update OAuthAccount record
     oauth_acc = (
         db.query(OAuthAccount)
@@ -650,6 +676,7 @@ def unlink_google_account(
         )
 
     current_user.google_id = None
+    current_user.auth_provider = "local"
     db.query(OAuthAccount).filter(
         OAuthAccount.user_id == current_user.id, OAuthAccount.provider == "google"
     ).delete()

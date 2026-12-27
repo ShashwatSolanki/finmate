@@ -1,16 +1,18 @@
-import uuid
 import csv
-import io
+import re
+import uuid
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import get_current_user
 from app.db.models import User
+from app.invoice.csv_invoice import parse_invoice_csv as _csv_invoice
 from app.invoice.parse_invoice import parse_invoice_text
-from app.invoice.pdf_invoice import build_invoice_pdf, build_invoice_pdf_from_structured
+from app.invoice.pdf_invoice import build_invoice_pdf_from_structured
 from app.invoice.schemas import ParseInvoiceResult, ParsedLineItem, StructuredInvoice
 from app.invoice.text_extract import extract_invoice_text
 
@@ -57,60 +59,6 @@ class InvoicePdfBody(BaseModel):
     tax: Decimal | None = None
 
 
-def _csv_decimal(value: str | None) -> Decimal | None:
-    raw = (value or "").strip().replace(",", "").replace("₹", "")
-    if not raw:
-        return None
-    try:
-        return Decimal(raw)
-    except Exception:
-        return None
-
-
-def _csv_invoice(data: bytes, filename: str) -> ParseInvoiceResult:
-    """Convert the common one-row-per-item invoice CSV format into one invoice."""
-    try:
-        text = data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        text = data.decode("latin-1")
-    reader = csv.DictReader(io.StringIO(text))
-    headers = {str(h or "").strip().lower() for h in (reader.fieldnames or [])}
-    if not {"item", "amount"}.issubset(headers):
-        raise ValueError("This CSV is not an invoice format. Expected at least item and amount columns.")
-    rows = list(reader)
-    if not rows:
-        raise ValueError("The invoice CSV has no data rows.")
-    first = {str(k or "").strip().lower(): v for k, v in rows[0].items()}
-    items: list[ParsedLineItem] = []
-    for index, row in enumerate(rows, start=2):
-        record = {str(k or "").strip().lower(): v for k, v in row.items()}
-        description = (record.get("item") or "").strip()
-        amount = _csv_decimal(record.get("amount"))
-        if not description or amount is None:
-            raise ValueError(f"Invoice CSV row {index} needs both item and amount.")
-        quantity_raw = _csv_decimal(record.get("quantity"))
-        unit_price = _csv_decimal(record.get("unit_price"))
-        items.append(ParsedLineItem(description=description, amount=amount, quantity=float(quantity_raw) if quantity_raw is not None else None, unit_price=unit_price))
-    cgst = _csv_decimal(first.get("cgst")) or Decimal("0")
-    sgst = _csv_decimal(first.get("sgst")) or Decimal("0")
-    tax = cgst + sgst
-    subtotal = _csv_decimal(first.get("subtotal")) or sum((item.amount for item in items), start=Decimal("0"))
-    total = _csv_decimal(first.get("total")) or subtotal + tax
-    invoice = StructuredInvoice(
-        invoice_number=(first.get("invoice_no") or first.get("invoice_number") or None),
-        invoice_date=first.get("invoice_date") or None,
-        vendor_name=first.get("seller") or first.get("vendor") or None,
-        bill_to=first.get("buyer") or first.get("bill_to") or None,
-        currency=(first.get("currency") or "USD").upper(),
-        line_items=items,
-        subtotal=subtotal,
-        tax=tax or None,
-        total=total,
-        notes="Imported from invoice CSV",
-    )
-    return ParseInvoiceResult(source_type="csv", filename=filename, confidence="high", extracted_text_preview=text[:2000], invoice=invoice)
-
-
 def _structured_from_body(body: InvoicePdfBody) -> StructuredInvoice:
     items = [
         ParsedLineItem(
@@ -150,7 +98,8 @@ async def parse_invoice_upload(
 
     filename = file.filename or "upload"
     try:
-        source_type, text, warnings = extract_invoice_text(
+        source_type, text, warnings = await run_in_threadpool(
+            extract_invoice_text,
             data=data,
             content_type=file.content_type,
             filename=filename,
@@ -165,7 +114,12 @@ async def parse_invoice_upload(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Could not extract text from this file. Try a clearer scan or a text-based PDF.",
         )
-    return parse_invoice_text(text, source_type=source_type, filename=filename, warnings=warnings)
+    try:
+        return await run_in_threadpool(
+            parse_invoice_text, text, source_type=source_type, filename=filename, warnings=warnings
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Could not read invoice fields. Check the file and try again.") from exc
 
 
 @router.post("/parse/csv", response_model=ParseInvoiceResult)
@@ -178,9 +132,20 @@ async def parse_invoice_csv_upload(
     if not data:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Empty file.")
     try:
-        return _csv_invoice(data, file.filename or "invoice.csv")
+        return await run_in_threadpool(_csv_invoice, data, file.filename or "invoice.csv")
+    except csv.Error as exc:
+        raise HTTPException(status_code=422, detail="Malformed CSV. Check delimiters and quoted fields.") from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+
+def _pdf_download(pdf_bytes: bytes, ref: str) -> Response:
+    safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "-", ref).strip("-") or "export"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="invoice-{safe_name}.pdf"'},
+    )
 
 
 @router.post("/pdf")
@@ -194,15 +159,11 @@ def invoice_pdf(
         pdf_bytes = build_invoice_pdf_from_structured(
             structured,
             invoice_ref=ref,
-            bill_to_fallback=body.bill_to or current.email,
+            bill_to_fallback="",
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
-    return Response(
-        content=pdf_bytes,
-        media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="invoice-{ref}.pdf"'},
-    )
+    return _pdf_download(pdf_bytes, ref)
 
 
 @router.post("/pdf/structured")
@@ -216,12 +177,8 @@ def invoice_pdf_structured(
         pdf_bytes = build_invoice_pdf_from_structured(
             body,
             invoice_ref=ref,
-            bill_to_fallback=body.bill_to or current.email,
+            bill_to_fallback="",
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
-    return Response(
-        content=pdf_bytes,
-        media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="invoice-{ref}.pdf"'},
-    )
+    return _pdf_download(pdf_bytes, ref)

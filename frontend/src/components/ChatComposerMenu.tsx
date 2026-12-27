@@ -1,10 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { useAuth } from "../lib/auth";
+import { Download, Paperclip, FileText, Table2, MessagesSquare } from "lucide-react";
+import { isInvoiceCsv, validateTransactionCsv } from "../lib/imports";
 import {
   apiFetch,
   authHeaders,
   authHeadersMultipart,
   downloadBlob,
+  readApiError,
+  storePendingInvoice,
   type ChatMessage,
   type ParseInvoiceResult,
   type StructuredInvoice,
@@ -69,8 +73,18 @@ export default function ChatComposerMenu({
         setExportOpen(false);
       }
     }
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        setImportOpen(false);
+        setExportOpen(false);
+      }
+    }
     document.addEventListener("mousedown", onDocClick);
-    return () => document.removeEventListener("mousedown", onDocClick);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      document.removeEventListener("keydown", onKeyDown);
+    };
   }, []);
 
   async function handleInvoiceFile(file: File) {
@@ -87,11 +101,11 @@ export default function ChatComposerMenu({
         headers: authHeadersMultipart(token),
         body: form,
       });
-      if (!res.ok) throw new Error(await res.text());
+      if (!res.ok) throw new Error(await readApiError(res, "Invoice parse failed"));
       const data = (await res.json()) as ParseInvoiceResult;
       // Keep the structured result available to Invoice Studio without turning a
       // file import into a second, slow chat/LLM request.
-      sessionStorage.setItem("finmate_pending_invoice", JSON.stringify(data.invoice));
+      storePendingInvoice(data.invoice);
       await onInvoiceImported(
         data.invoice,
         file.name,
@@ -119,9 +133,9 @@ export default function ChatComposerMenu({
     onImportStatus(null);
     let transactionsWereImported = false;
     try {
+      if (file.size > 12 * 1024 * 1024) throw new Error("Choose a file no larger than 12 MiB.");
       const csvText = await file.text();
-      const header = csvText.split(/\r?\n/, 1)[0].toLowerCase();
-      if (header.includes("invoice_no") && header.includes("item") && header.includes("amount")) {
+      if (isInvoiceCsv(csvText)) {
         const form = new FormData();
         form.append("file", file);
         const invoiceResponse = await apiFetch("/api/invoices/parse/csv", {
@@ -129,9 +143,11 @@ export default function ChatComposerMenu({
           headers: authHeadersMultipart(token),
           body: form,
         });
-        if (!invoiceResponse.ok) throw new Error(await invoiceResponse.text());
+        if (!invoiceResponse.ok) {
+          throw new Error(await readApiError(invoiceResponse, "Invoice CSV parse failed"));
+        }
         const invoiceData = (await invoiceResponse.json()) as ParseInvoiceResult;
-        sessionStorage.setItem("finmate_pending_invoice", JSON.stringify(invoiceData.invoice));
+        storePendingInvoice(invoiceData.invoice);
         await onInvoiceImported(
           invoiceData.invoice,
           file.name,
@@ -142,12 +158,13 @@ export default function ChatComposerMenu({
         onImportStatus(null);
         return;
       }
+      validateTransactionCsv(csvText);
       const res = await apiFetch("/api/transactions/import/csv", {
         method: "POST",
         headers: authHeaders(token),
         body: JSON.stringify({ csv_text: csvText }),
       });
-      if (!res.ok) throw new Error(await res.text());
+      if (!res.ok) throw new Error(await readApiError(res, "CSV import failed"));
       const data = (await res.json()) as {
         imported_count: number;
         skipped_count: number;
@@ -171,7 +188,11 @@ export default function ChatComposerMenu({
         // status is needed above the composer.
         onImportStatus(null);
       } else {
-        onImportStatus(`No transaction rows were imported from ${file.name}.`);
+        const sampleErrors = (data.sample_errors ?? []).slice(0, 2).join("; ");
+        onImportError(
+          `No transaction rows were imported from ${file.name}.` +
+            (sampleErrors ? ` ${sampleErrors}` : ""),
+        );
       }
     } catch (err) {
       const detail = err instanceof Error ? err.message : "CSV import failed";
@@ -194,7 +215,7 @@ export default function ChatComposerMenu({
     onImportError(null);
     try {
       const res = await apiFetch("/api/transactions/export/csv", { headers: authHeaders(token) });
-      if (!res.ok) throw new Error(await res.text());
+      if (!res.ok) throw new Error(await readApiError(res, "Export failed"));
       const blob = await res.blob();
       downloadBlob(blob, "finmate-transactions.csv");
       onImportStatus("Transactions exported as CSV.");
@@ -256,6 +277,9 @@ export default function ChatComposerMenu({
           type="button"
           className="composer-icon-btn"
           aria-label="Import file"
+          aria-haspopup="true"
+          aria-expanded={importOpen}
+          aria-controls="composer-import-menu"
           title="Import invoice or CSV"
           disabled={isDisabled}
           onClick={() => {
@@ -263,19 +287,19 @@ export default function ChatComposerMenu({
             setImportOpen((v) => !v);
           }}
         >
-          +
+          <Paperclip/>
         </button>
         {importOpen && (
-          <div className="composer-menu" role="menu">
+          <div className="composer-menu" id="composer-import-menu">
             <button
               type="button"
-              role="menuitem"
+              autoFocus
               onClick={() => invoiceInputRef.current?.click()}
             >
-              Invoice PDF or image
+              <FileText/>Invoice PDF or image
             </button>
-            <button type="button" role="menuitem" onClick={() => csvInputRef.current?.click()}>
-              Import CSV (transactions or invoice)
+            <button type="button" onClick={() => csvInputRef.current?.click()}>
+              <Table2/>Transaction or invoice CSV
             </button>
           </div>
         )}
@@ -286,6 +310,9 @@ export default function ChatComposerMenu({
           type="button"
           className="composer-icon-btn"
           aria-label="Export or download"
+          aria-haspopup="true"
+          aria-expanded={exportOpen}
+          aria-controls="composer-export-menu"
           title="Export data"
           disabled={isDisabled}
           onClick={() => {
@@ -293,20 +320,19 @@ export default function ChatComposerMenu({
             setExportOpen((v) => !v);
           }}
         >
-          ↓
+          <Download/>
         </button>
         {exportOpen && (
-          <div className="composer-menu" role="menu">
-            <button type="button" role="menuitem" onClick={() => void exportTransactions()}>
-              Download transactions (CSV)
+          <div className="composer-menu" id="composer-export-menu">
+            <button type="button" autoFocus onClick={() => void exportTransactions()}>
+              <Table2/>Download transactions (CSV)
             </button>
             <button
               type="button"
-              role="menuitem"
               onClick={exportConversation}
               disabled={messages.length === 0}
             >
-              Download conversation
+              <MessagesSquare/>Download conversation
             </button>
           </div>
         )}

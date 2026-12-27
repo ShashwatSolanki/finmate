@@ -1,22 +1,39 @@
-import { FormEvent, useCallback, useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import { FormEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ArrowLeft, ArrowLeftRight, ChartNoAxesCombined, FileText, UserRound } from "lucide-react";
+import Brand from "../components/Brand";
+import { validateTransactionCsv } from "../lib/imports";
+import { Link, useLocation } from "react-router-dom";
 import { useAuth } from "../lib/auth";
-import { apiFetch, authHeaders, type OnboardingProfile } from "../lib/api";
+import {
+  apiFetch,
+  authHeaders,
+  downloadBlob,
+  readApiError,
+  type OnboardingProfile,
+} from "../lib/api";
 import InvoiceImportPanel from "../components/InvoiceImportPanel";
 
+const sections = [
+  { id: "profile", title: "Financial profile", icon: UserRound },
+  { id: "transactions", title: "Transactions", icon: ArrowLeftRight },
+  { id: "portfolio", title: "Portfolio", icon: ChartNoAxesCombined },
+  { id: "invoices", title: "Invoice Studio", icon: FileText },
+];
+
 export default function SettingsPage() {
+  const { hash } = useLocation();
+  const view = sections.find(section => "#" + section.id === hash)?.id ?? "profile";
   const { token } = useAuth();
   const [onboardIncome, setOnboardIncome] = useState("");
   const [onboardLocation, setOnboardLocation] = useState("");
   const [onboardGoals, setOnboardGoals] = useState("");
   const [onboardRisk, setOnboardRisk] = useState("moderate");
   const [onboardCurrency, setOnboardCurrency] = useState("INR");
-  const [csvText, setCsvText] = useState(
-    "occurred_on,amount,category,description,currency\n2026-04-01,-1200,Rent,April rent,INR",
-  );
+  const [csvText, setCsvText] = useState("");
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [deletingSymbol, setDeletingSymbol] = useState<string | null>(null);
   const [holdings, setHoldings] = useState<Array<{
     id: string;
     symbol: string;
@@ -32,38 +49,73 @@ export default function SettingsPage() {
   const [holdingQuantity, setHoldingQuantity] = useState("");
   const [holdingCost, setHoldingCost] = useState("");
   const [holdingCurrency, setHoldingCurrency] = useState("INR");
+  const profileEdited = useRef(false);
+  const portfolioRequest = useRef(0);
 
   const loadProfile = useCallback(async () => {
     if (!token) return;
-    const res = await apiFetch("/api/users/onboarding/profile", { headers: authHeaders(token) });
-    if (!res.ok) return;
-    const data = (await res.json()) as OnboardingProfile;
-    if (!data.saved) return;
-    if (data.monthly_income != null) setOnboardIncome(String(data.monthly_income));
-    if (data.location) setOnboardLocation(data.location);
-    if (data.goals.length) setOnboardGoals(data.goals.join(", "));
-    if (data.risk_tolerance) setOnboardRisk(data.risk_tolerance);
-    if (data.currency) setOnboardCurrency(data.currency);
+    try {
+      const res = await apiFetch("/api/users/onboarding/profile", { headers: authHeaders(token) });
+      if (!res.ok) {
+        setError(await readApiError(res, "Could not load your financial profile."));
+        return;
+      }
+      const data = (await res.json()) as OnboardingProfile;
+      if (!data.saved || profileEdited.current) return;
+      if (data.monthly_income != null) setOnboardIncome(String(data.monthly_income));
+      if (data.location) setOnboardLocation(data.location);
+      if (data.goals.length) setOnboardGoals(data.goals.join(", "));
+      if (data.risk_tolerance) setOnboardRisk(data.risk_tolerance);
+      if (data.currency) setOnboardCurrency(data.currency);
+    } catch {
+      setError("Could not load your financial profile. Check your connection and try again.");
+    }
   }, [token]);
 
   useEffect(() => {
-    void loadProfile();
-  }, [loadProfile]);
+    if (view === "profile" && !profileEdited.current) void loadProfile();
+  }, [loadProfile, view]);
 
-  async function loadPortfolio() {
-    if (!token) return;
-    const res = await apiFetch("/api/portfolio/summary", { headers: authHeaders(token) });
-    if (!res.ok) return;
-    setHoldings(await res.json());
+  async function loadPortfolio(): Promise<boolean> {
+    if (!token) return false;
+    const request = ++portfolioRequest.current;
+    try {
+      const res = await apiFetch("/api/portfolio/summary", { headers: authHeaders(token) });
+      if (request !== portfolioRequest.current) return false;
+      if (!res.ok) {
+        setError(await readApiError(res, "Could not load your portfolio."));
+        return false;
+      }
+      const data = await res.json();
+      if (request !== portfolioRequest.current) return false;
+      setHoldings(data);
+      return true;
+    } catch {
+      if (request === portfolioRequest.current) setError("Could not load your portfolio. Check your connection and try again.");
+      return false;
+    }
   }
 
+  useLayoutEffect(() => {
+    window.scrollTo(0, 0);
+    setError(null);
+    setStatus(null);
+  }, [view]);
+
   useEffect(() => {
-    void loadPortfolio();
-  }, [token]);
+    if (view === "portfolio") void loadPortfolio();
+    return () => { portfolioRequest.current++; };
+  }, [token, view]);
 
   async function refreshPortfolio() {
-    await loadPortfolio();
-    setStatus("Portfolio prices refreshed.");
+    setError(null);
+    setStatus(null);
+    setLoading(true);
+    try {
+      if (await loadPortfolio()) setStatus("Portfolio prices refreshed.");
+    } finally {
+      setLoading(false);
+    }
   }
 
   async function addHolding(e: FormEvent) {
@@ -83,7 +135,7 @@ export default function SettingsPage() {
           currency: holdingCurrency.trim().toUpperCase(),
         }),
       });
-      if (!res.ok) throw new Error(await res.text());
+      if (!res.ok) throw new Error(await readApiError(res, "Could not save holding."));
       await loadPortfolio();
       setHoldingSymbol("");
       setHoldingQuantity("");
@@ -97,18 +149,23 @@ export default function SettingsPage() {
   }
 
   async function deleteHolding(symbol: string) {
-    if (!token) return;
+    if (!token || !window.confirm(`Remove all units of ${symbol} from your portfolio?`)) return;
     setError(null);
-    const res = await apiFetch(`/api/portfolio/holdings/${encodeURIComponent(symbol)}`, {
-      method: "DELETE",
-      headers: authHeaders(token),
-    });
-    if (!res.ok) {
-      setError(await res.text());
-      return;
+    setStatus(null);
+    setDeletingSymbol(symbol);
+    try {
+      const res = await apiFetch(`/api/portfolio/holdings/${encodeURIComponent(symbol)}`, {
+        method: "DELETE",
+        headers: authHeaders(token),
+      });
+      if (!res.ok) throw new Error(await readApiError(res, "Could not remove holding."));
+      await loadPortfolio();
+      setStatus(`${symbol} removed from portfolio.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not remove holding.");
+    } finally {
+      setDeletingSymbol(null);
     }
-    await loadPortfolio();
-    setStatus(`${symbol} removed from portfolio.`);
   }
 
   async function saveOnboarding(e: FormEvent) {
@@ -142,18 +199,11 @@ export default function SettingsPage() {
           location: onboardLocation.trim(),
           goals,
           risk_tolerance: onboardRisk,
-          currency: onboardCurrency.trim() || "USD",
+          currency: onboardCurrency.trim().toUpperCase(),
         }),
       });
       if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        let msg = "Could not save financial profile.";
-        if (typeof errData.detail === "string") {
-          msg = errData.detail;
-        } else if (Array.isArray(errData.detail)) {
-          msg = errData.detail.map((d: any) => d.msg || JSON.stringify(d)).join(". ");
-        }
-        throw new Error(msg);
+        throw new Error(await readApiError(res, "Could not save financial profile."));
       }
       setStatus("Financial profile saved. FinMate will use this in chat context.");
     } catch (err) {
@@ -169,17 +219,27 @@ export default function SettingsPage() {
     setStatus(null);
     setLoading(true);
     try {
+      validateTransactionCsv(csvText);
       const res = await apiFetch("/api/transactions/import/csv", {
         method: "POST",
         headers: authHeaders(token),
         body: JSON.stringify({ csv_text: csvText }),
       });
-      if (!res.ok) throw new Error(await res.text());
+      if (!res.ok) throw new Error(await readApiError(res, "Import failed"));
       const data = (await res.json()) as {
         imported_count: number;
         skipped_count: number;
+        already_imported?: boolean;
+        duplicate_rows_skipped?: number;
         sample_errors?: string[];
       };
+      if (data.already_imported || (!data.imported_count && data.duplicate_rows_skipped)) {
+        setStatus("These transactions are already in your account. No new rows were added.");
+        return;
+      }
+      if (!data.imported_count) {
+        throw new Error(data.sample_errors?.[0] || "No transactions found. Check the dates and amounts.");
+      }
       setStatus(
         `Imported ${data.imported_count} rows, skipped ${data.skipped_count}.` +
           (data.sample_errors?.length ? ` Errors: ${data.sample_errors.slice(0, 2).join("; ")}` : ""),
@@ -206,14 +266,8 @@ export default function SettingsPage() {
           currency: "USD",
         }),
       });
-      if (!res.ok) throw new Error(await res.text());
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "invoice-sample.pdf";
-      a.click();
-      URL.revokeObjectURL(url);
+      if (!res.ok) throw new Error(await readApiError(res, "PDF generation failed"));
+      downloadBlob(await res.blob(), "invoice-sample.pdf");
     } catch (err) {
       setError(err instanceof Error ? err.message : "PDF failed");
     }
@@ -221,21 +275,29 @@ export default function SettingsPage() {
 
   return (
     <div className="settings-page">
-      <header className="settings-header">
-        <div>
-          <Link to="/chat" className="back-link">
-            ← Back to chat
-          </Link>
-          <h1>Settings</h1>
-          <p className="muted">Manage your profile, transactions, and tools</p>
+      <aside className="settings-nav">
+        <Link to="/chat"><Brand/></Link>
+        <Link to="/chat" className="back-link"><ArrowLeft/> Back to chat</Link>
+        <h1>Settings</h1>
+        <nav className="tools" aria-label="Settings">
+          {sections.map(({ id, title, icon: Icon }) =>
+            <Link key={id} to={"#" + id} aria-current={view === id ? "page" : undefined}><Icon/>{title}</Link>)}
+        </nav>
+      </aside>
+      <main className="settings-content">
+
+      {(status || error) && (
+        <div className="settings-feedback">
+          {status && <p className="status-text" role="status" aria-live="polite">{status}</p>}
+          {error && <p className="error-text" role="alert">{error}</p>}
         </div>
-      </header>
+      )}
 
       <div className="settings-grid">
-        <section className="settings-card">
+        <section hidden={view !== "profile"} className="settings-card">
           <h2>Financial profile</h2>
           <p className="muted">Used by budget and investment agents for personalized advice.</p>
-          <form onSubmit={saveOnboarding} className="settings-form">
+          <form onSubmit={saveOnboarding} className="settings-form" onChange={() => { profileEdited.current = true; }}>
             <label htmlFor="income">Monthly income</label>
             <input
               id="income"
@@ -269,29 +331,54 @@ export default function SettingsPage() {
               <option value="aggressive">Aggressive</option>
             </select>
             <label htmlFor="currency">Currency</label>
-            <input id="currency" value={onboardCurrency} onChange={(e) => setOnboardCurrency(e.target.value)} />
+            <input id="currency" required pattern="[a-zA-Z]{3}" maxLength={3} value={onboardCurrency} onChange={(e) => setOnboardCurrency(e.target.value)} />
             <button type="submit" className="btn-primary" disabled={loading}>
               Save profile
             </button>
           </form>
         </section>
 
-        <section className="settings-card">
+        <section hidden={view !== "transactions"} className="settings-card">
           <h2>Import transactions</h2>
-          <p className="muted">Paste CSV with columns: occurred_on, amount, category, description, currency</p>
-          <textarea value={csvText} onChange={(e) => setCsvText(e.target.value)} rows={8} />
-          <button type="button" className="btn-secondary" onClick={importCsv} disabled={loading}>
+          <p className="muted">Choose a bank CSV or paste rows below. Check the preview before importing.</p>
+          <label htmlFor="csv-file">Transaction file</label>
+          <input type="file" id="csv-file" accept=".csv,text/csv" disabled={loading} onChange={async e => {
+            const file = e.target.files?.[0];
+            if (!file) return;
+            setCsvText("");
+            setStatus(null);
+            setError(null);
+            setLoading(true);
+            try {
+              if (file.size > 1_200_000) throw new Error("Split the bank CSV into files under 300,000 characters.");
+              setCsvText(await file.text());
+            } catch (err) {
+              setError(err instanceof Error ? err.message : "Could not read the CSV.");
+            } finally {
+              setLoading(false);
+            }
+          }}/>
+          <label htmlFor="csv-text">CSV preview</label>
+          <textarea
+            id="csv-text"
+            aria-label="Transactions CSV"
+            value={csvText}
+            onChange={(e) => setCsvText(e.target.value)}
+            placeholder={"occurred_on,amount,category,description,currency\n2026-04-01,-1200,Rent,April rent,INR"}
+            rows={8}
+          />
+          <button type="button" className="btn-primary" onClick={importCsv} disabled={loading || !csvText.trim()}>
             Import CSV
           </button>
         </section>
 
-        <section className="settings-card">
+        <section hidden={view !== "portfolio"} className="settings-card">
           <h2>Investment portfolio</h2>
           <p className="muted">
             Store your holdings here. FinMate uses quantity and average cost to calculate unrealized P/L from live prices.
           </p>
           <div className="portfolio-toolbar">
-            <p className="muted">Add a holding or refresh live prices.</p>
+            <p className="muted">Buying more of a ticker updates its average cost.</p>
             <button type="button" className="btn-secondary" onClick={() => void refreshPortfolio()} disabled={loading}>
               Refresh prices
             </button>
@@ -309,7 +396,7 @@ export default function SettingsPage() {
             <input
               id="holding-quantity"
               type="number"
-              min="0.000001"
+              min="0.00000001"
               step="any"
               value={holdingQuantity}
               onChange={(e) => setHoldingQuantity(e.target.value)}
@@ -320,8 +407,8 @@ export default function SettingsPage() {
             <input
               id="holding-cost"
               type="number"
-              min="0.01"
-              step="0.01"
+              min="0.0001"
+              step="0.0001"
               value={holdingCost}
               onChange={(e) => setHoldingCost(e.target.value)}
               placeholder="1450"
@@ -336,7 +423,7 @@ export default function SettingsPage() {
               required
             />
             <button type="submit" className="btn-primary" disabled={loading}>
-              Add / update holding
+              Add purchase
             </button>
           </form>
 
@@ -352,8 +439,8 @@ export default function SettingsPage() {
               <>
                 <div className="portfolio-summary">
                   <div><span>Invested</span><strong>{sameCurrency ? invested.toFixed(2) + " " + currency : "Mixed currencies"}</strong></div>
-                  <div><span>Current value</span><strong>{sameCurrency && valued ? current.toFixed(2) + " " + currency : sameCurrency ? "—" : "Mixed currencies"}</strong></div>
-                  <div><span>Unrealized P/L</span><strong>{sameCurrency && valued ? (profit >= 0 ? "+" : "") + profit.toFixed(2) + " " + currency : sameCurrency ? "—" : "Mixed currencies"}</strong></div>
+                  <div><span>Current value</span><strong>{sameCurrency && valued === holdings.length ? current.toFixed(2) + " " + currency : sameCurrency ? "—" : "Mixed currencies"}</strong></div>
+                  <div><span>Unrealized P/L</span><strong>{sameCurrency && valued === holdings.length ? (profit >= 0 ? "+" : "") + profit.toFixed(2) + " " + currency : sameCurrency ? "—" : "Mixed currencies"}</strong></div>
                   <div><span>Holdings valued</span><strong>{valued}/{holdings.length}</strong></div>
                 </div>
                 <div className="portfolio-list">
@@ -371,8 +458,13 @@ export default function SettingsPage() {
                           {holding.unrealized_profit_pct != null ? " (" + Number(holding.unrealized_profit_pct).toFixed(2) + "%)" : ""}
                         </span>
                       </div>
-                      <button type="button" className="btn-ghost portfolio-remove" onClick={() => void deleteHolding(holding.symbol)}>
-                        Remove
+                      <button
+                        type="button"
+                        className="btn-ghost portfolio-remove"
+                        onClick={() => void deleteHolding(holding.symbol)}
+                        disabled={deletingSymbol === holding.symbol}
+                      >
+                        {deletingSymbol === holding.symbol ? "Removing…" : "Remove"}
                       </button>
                     </div>
                   ))}
@@ -382,19 +474,19 @@ export default function SettingsPage() {
           })()}
         </section>
 
-        <InvoiceImportPanel onStatus={setStatus} onError={setError} />
+        <div hidden={view !== "invoices"}>
+        <InvoiceImportPanel active={view === "invoices"} onStatus={setStatus} onError={setError} />
 
         <section className="settings-card">
           <h2>Quick sample PDF</h2>
-          <p className="muted">Generate a demo invoice PDF from hard-coded line items.</p>
-          <button type="button" className="btn-secondary" onClick={downloadSamplePdf}>
+          <p className="muted">Preview the PDF layout with two example items.</p>
+          <button type="button" className="btn-secondary" onClick={downloadSamplePdf} disabled={loading}>
             Download sample PDF
           </button>
         </section>
+        </div>
       </div>
-
-      {status && <p className="status-text">{status}</p>}
-      {error && <p className="error-text">{error}</p>}
+      </main>
     </div>
   );
 }

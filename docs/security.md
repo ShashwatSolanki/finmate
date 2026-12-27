@@ -11,6 +11,7 @@ This document tracks security-specific behavior and deployment checks. It is not
 - Verification and password-reset codes are persisted as salted PBKDF2 hashes. On first startup after deployment, PostgreSQL migration code adds hash columns and clears legacy plaintext OTPs. Pending legacy codes are intentionally invalidated; users must request fresh codes.
 - Account creation is rate-limited by normalized email and client IP. Google OAuth login is rate-limited by client IP, and account linking is rate-limited by account and IP to bound remote token-verification calls. Production/staging still require shared Redis rate limiting.
 - OTP previews in API responses are returned only when mock email is explicitly enabled in known local/test environments; other environment names fail closed.
+- Mock Google credentials require `AUTH_ALLOW_MOCK_GOOGLE=true` in a known local/test environment. Real ID tokens are always verified against Google's `tokeninfo` endpoint and the configured client ID audience; startup fails if mock Google auth is enabled in staging/production or an unknown environment.
 - Protected frontend requests use a shared single-flight refresh flow: expired access tokens trigger one refresh attempt, the token pair is rotated, and the original request is retried once.
 - Invalid structured invoice PDF requests return a validation response rather than an unhandled server error.
 

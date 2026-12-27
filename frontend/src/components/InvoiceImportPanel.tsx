@@ -4,12 +4,19 @@ import {
   apiFetch,
   authHeaders,
   authHeadersMultipart,
+  downloadBlob,
+  readApiError,
+  takePendingInvoice,
   type ParseInvoiceResult,
   type StructuredInvoice,
 } from "../lib/api";
 import { sanitizeDownloadBaseName } from "../lib/filename";
 
+import { invoiceCsv } from "../lib/invoiceCsv";
+import { type Draft, invoiceDraft, lineAmount, summarize } from "../lib/invoiceEditor";
+
 type Props = {
+  active: boolean;
   onStatus: (msg: string | null) => void;
   onError: (msg: string | null) => void;
 };
@@ -20,91 +27,103 @@ const EMPTY: StructuredInvoice = {
   due_date: null,
   vendor_name: null,
   bill_to: null,
-  currency: "USD",
-  line_items: [],
+  currency: "INR",
+  line_items: [{description: "", quantity: 1, unit_price: null, amount: "" }],
   subtotal: null,
   tax: null,
   total: null,
   notes: null,
 };
 
-export default function InvoiceImportPanel({ onStatus, onError }: Props) {
+export default function InvoiceImportPanel({ active, onStatus, onError }: Props) {
   const { token } = useAuth();
   const [file, setFile] = useState<File | null>(null);
   const [parseResult, setParseResult] = useState<ParseInvoiceResult | null>(null);
-  const [invoice, setInvoice] = useState<StructuredInvoice>(EMPTY);
-  const [loading, setLoading] = useState(false);
-  const [customPdfFilename, setCustomPdfFilename] = useState("");
+  const [invoice, setInvoice] = useState<Draft>(EMPTY);
+  const [operation, setOperation] = useState<"import" | "pdf" | null>(null);
+  const loading = operation !== null;
+  const [customFilename, setCustomFilename] = useState("");
 
   useEffect(() => {
-    const saved = sessionStorage.getItem("finmate_pending_invoice");
-    if (!saved) return;
-    try {
-      const parsed = JSON.parse(saved) as StructuredInvoice;
-      if (Array.isArray(parsed.line_items) && parsed.line_items.length) {
-        setInvoice(parsed);
-        onStatus("Loaded the invoice you parsed in chat. Review it and download when ready.");
-      }
-    } catch {
-      // Ignore stale browser storage; a fresh upload remains available.
-    }
-  }, [onStatus]);
+    if (!active) return;
+    // Taking the value removes it so a later visit cannot resurrect an old
+    // invoice, and logout clears any value that was never opened here.
+    const saved = takePendingInvoice<StructuredInvoice>();
+    if (!saved || !Array.isArray(saved.line_items)) return;
+    setInvoice(invoiceDraft(saved));
+    onStatus("Invoice loaded from chat. Review it before downloading.");
+  }, [active, onStatus]);
 
   async function parseUpload() {
     if (!token || !file) return;
     onError(null);
     onStatus(null);
-    setLoading(true);
+    setOperation("import");
     try {
       const form = new FormData();
       form.append("file", file);
-      const res = await apiFetch("/api/invoices/parse", {
+      const res = await apiFetch(/\.csv$/i.test(file.name) ? "/api/invoices/parse/csv" : "/api/invoices/parse", {
         method: "POST",
         headers: authHeadersMultipart(token),
         body: form,
       });
-      if (!res.ok) throw new Error(await res.text());
+      if (!res.ok) throw new Error(await readApiError(res, "Invoice parse failed"));
       const data = (await res.json()) as ParseInvoiceResult;
       setParseResult(data);
-      setInvoice(data.invoice);
+      setInvoice(invoiceDraft(data.invoice));
       onStatus(
         `Parsed ${data.source_type.toUpperCase()} invoice (${data.confidence} confidence) — ${data.invoice.line_items.length} line items.`,
       );
     } catch (err) {
       onError(err instanceof Error ? err.message : "Parse failed");
     } finally {
-      setLoading(false);
+      setOperation(null);
     }
+  }
+
+  function exportData(): StructuredInvoice {
+    return {
+      ...invoice,
+      line_items: invoice.line_items.map(line => ({
+        ...line, quantity: line.quantity == null ? null : Number(line.quantity),
+      })),
+      subtotal: subtotal.toFixed(2),
+      total: total.toFixed(2),
+    };
+  }
+
+  function filename() {
+    return sanitizeDownloadBaseName(customFilename, `invoice-${invoice.invoice_number || "export"}`);
+  }
+
+  function downloadCsv() {
+    onError(null);
+    downloadBlob(new Blob([invoiceCsv(exportData())], {type: "text/csv;charset=utf-8"}), filename() + ".csv");
+    onStatus("CSV downloaded.");
   }
 
   async function downloadPdf() {
     if (!token || invoice.line_items.length === 0) return;
     onError(null);
-    setLoading(true);
+    onStatus(null);
+    setOperation("pdf");
     try {
       const res = await apiFetch("/api/invoices/pdf/structured", {
         method: "POST",
         headers: authHeaders(token),
-        body: JSON.stringify({ ...invoice, subtotal: subtotal.toFixed(2), total: total.toFixed(2) }),
+        body: JSON.stringify(exportData()),
       });
-      if (!res.ok) throw new Error(await res.text());
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      const defaultBaseName = `invoice-${invoice.invoice_number || "export"}`;
-      a.download = `${sanitizeDownloadBaseName(customPdfFilename, defaultBaseName)}.pdf`;
-      a.click();
-      URL.revokeObjectURL(url);
+      if (!res.ok) throw new Error(await readApiError(res, "PDF generation failed"));
+      downloadBlob(await res.blob(), filename() + ".pdf");
       onStatus("PDF downloaded.");
     } catch (err) {
       onError(err instanceof Error ? err.message : "PDF failed");
     } finally {
-      setLoading(false);
+      setOperation(null);
     }
   }
 
-  function updateField<K extends keyof StructuredInvoice>(key: K, value: StructuredInvoice[K]) {
+  function updateField<K extends keyof Draft>(key: K, value: Draft[K]) {
     setInvoice((prev) => ({
       ...prev,
       [key]: value,
@@ -115,24 +134,29 @@ export default function InvoiceImportPanel({ onStatus, onError }: Props) {
   }
 
   function addLineItem() {
-    updateField("line_items", [...invoice.line_items, { description: "", quantity: null, unit_price: null, amount: "0.00" }]);
+    updateField("line_items", [...invoice.line_items, { description: "", quantity: 1, unit_price: null, amount: "" }]);
   }
 
   function removeLineItem(index: number) {
     updateField("line_items", invoice.line_items.filter((_, idx) => idx !== index));
   }
 
-  const subtotal = invoice.line_items.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
-  const tax = invoice.tax != null
-    ? Number(invoice.tax) || 0
-    : (invoice.tax_breakdown ?? []).reduce((sum, component) => sum + (Number(component.amount) || 0), 0);
-  const total = subtotal + tax;
+  const { subtotal, tax, total, invalid, invalidTax, changed } = summarize(invoice);
+  const validCurrency = /^[A-Z]{3}$/.test(invoice.currency);
+  const unrecognizedDate = [invoice.invoice_date, invoice.due_date].find(value =>
+    value && (!/^\d{4}-\d\d-\d\d$/.test(value) || !Number.isFinite(Date.parse(value)) ||
+      !new Date(value).toISOString().startsWith(value)));
+  const badDates = Boolean(unrecognizedDate || (invoice.invoice_date && invoice.due_date && invoice.due_date < invoice.invoice_date));
 
-  function updateLine(index: number, changes: Partial<StructuredInvoice["line_items"][number]>) {
+  const exportDisabled = loading || invoice.line_items.length === 0 || invalid || invalidTax || !validCurrency || badDates;
+
+  function updateLine(index: number, changes: Partial<Draft["line_items"][number]>) {
     const next = [...invoice.line_items];
     const item = { ...next[index], ...changes };
-    if (item.quantity != null && item.unit_price != null && Number(item.quantity) > 0 && Number(item.unit_price) >= 0) {
-      item.amount = (Number(item.quantity) * Number(item.unit_price)).toFixed(2);
+    if ("quantity" in changes || "unit_price" in changes) {
+      const computed = lineAmount(item);
+      if (computed !== null) item.amount = computed;
+      else if (lineAmount(next[index]) !== null) item.amount = "";
     }
     next[index] = item;
     updateField("line_items", next);
@@ -140,20 +164,20 @@ export default function InvoiceImportPanel({ onStatus, onError }: Props) {
 
   return (
     <section className="settings-card invoice-card">
-      <h2>Invoice studio</h2>
+      <h2>Invoice Studio</h2>
       <p className="muted">
-        Create a polished invoice from scratch, or upload a PDF/photo to extract and edit its details before downloading.
+        Create an invoice or import a file to review and edit.
       </p>
 
       <div className="invoice-structured invoice-create-form">
-        <h3>Create an invoice</h3>
+
         <div className="invoice-fields">
           <label>Invoice #<input value={invoice.invoice_number ?? ""} placeholder="INV-1001" onChange={(e) => updateField("invoice_number", e.target.value || null)} /></label>
           <label>Date<input type="date" value={invoice.invoice_date ?? ""} onChange={(e) => updateField("invoice_date", e.target.value || null)} /></label>
           <label>Due date<input type="date" value={invoice.due_date ?? ""} onChange={(e) => updateField("due_date", e.target.value || null)} /></label>
           <label>Your business<input value={invoice.vendor_name ?? ""} placeholder="Acme Studio" onChange={(e) => updateField("vendor_name", e.target.value || null)} /></label>
           <label>Bill to<input value={invoice.bill_to ?? ""} placeholder="Client name" onChange={(e) => updateField("bill_to", e.target.value || null)} /></label>
-          <label>Currency<input value={invoice.currency} onChange={(e) => updateField("currency", e.target.value.toUpperCase())} /></label>
+          <label>Currency<input maxLength={3} value={invoice.currency} onChange={(e) => updateField("currency", e.target.value.toUpperCase())} /></label>
         </div>
         <div className="invoice-table-wrap">
           <table className="invoice-editor-table">
@@ -161,19 +185,20 @@ export default function InvoiceImportPanel({ onStatus, onError }: Props) {
             <tbody>{invoice.line_items.map((li, idx) => (
               <tr key={idx}>
                 <td><input aria-label={`Item ${idx + 1} description`} value={li.description} placeholder="Service or item" onChange={(e) => updateLine(idx, { description: e.target.value })} /></td>
-                <td><input aria-label={`Item ${idx + 1} quantity`} inputMode="decimal" value={li.quantity ?? ""} placeholder="1" onChange={(e) => updateLine(idx, { quantity: e.target.value ? Number(e.target.value) : null })} /></td>
+                <td><input aria-label={`Item ${idx + 1} quantity`} inputMode="decimal" value={li.quantity ?? ""} placeholder="1" onChange={(e) => updateLine(idx, { quantity: e.target.value || null })} /></td>
                 <td><input aria-label={`Item ${idx + 1} rate`} inputMode="decimal" value={li.unit_price ?? ""} placeholder="0.00" onChange={(e) => updateLine(idx, { unit_price: e.target.value || null })} /></td>
-                <td><input aria-label={`Item ${idx + 1} amount`} inputMode="decimal" value={li.amount} placeholder="0.00" onChange={(e) => updateLine(idx, { amount: e.target.value })} /></td>
+                <td><input aria-label={`Item ${idx + 1} amount`} inputMode="decimal" readOnly={li.quantity != null && li.unit_price != null} value={li.amount} placeholder="0.00" onChange={(e) => updateLine(idx, { amount: e.target.value })} /></td>
                 <td><button type="button" className="btn-icon" aria-label="Remove line item" onClick={() => removeLineItem(idx)}>×</button></td>
               </tr>
             ))}</tbody>
           </table>
         </div>
+        <button type="button" className="btn-secondary sm" onClick={addLineItem}>+ Add line item</button>
         <div className="invoice-totals-editor">
           <label>GST / tax amount<input inputMode="decimal" value={invoice.tax ?? ""} placeholder="0.00" onChange={(e) => updateField("tax", e.target.value || null)} /></label>
           <dl>
             <div><dt>Subtotal</dt><dd>{subtotal.toFixed(2)} {invoice.currency}</dd></div>
-            <div><dt>{invoice.tax_breakdown?.length ? "Total tax" : "Tax"}</dt><dd>{tax.toFixed(2)} {invoice.currency}</dd></div>
+            <div><dt>{invoice.tax_breakdown?.length ? "Total tax" : "Tax"}</dt><dd>{tax?.toFixed(2) ?? "—"} {invoice.currency}</dd></div>
             <div className="grand-total"><dt>Total</dt><dd>{total.toFixed(2)} {invoice.currency}</dd></div>
           </dl>
           {invoice.tax_breakdown && invoice.tax_breakdown.length > 0 && (
@@ -187,36 +212,45 @@ export default function InvoiceImportPanel({ onStatus, onError }: Props) {
             </dl>
           )}
         </div>
+        {changed && <p className="status-text">Original total was {invoice.total}. The PDF will use the recalculated total of {total.toFixed(2)} {invoice.currency}.</p>}
+        {invalidTax && <p className="error-text">Enter tax as a non-negative amount with up to two decimal places.</p>}
+        {!validCurrency && <p className="error-text">Enter a three-letter currency code.</p>}
+        {badDates && <p className="error-text">{unrecognizedDate
+          ? "Check the imported date “" + unrecognizedDate + "” and select a valid date above."
+          : "The due date must be on or after the invoice date."}</p>}
+        {invalid && <p className="muted">Each row needs a description and a positive amount. Enter a quantity and rate to calculate the amount, or leave the rate blank to enter it manually.</p>}
         <label className="invoice-custom-filename">
-          PDF filename (optional)
+          Download filename (optional)
           <input
-            value={customPdfFilename}
-            onChange={(event) => setCustomPdfFilename(event.target.value)}
+            value={customFilename}
+            onChange={(event) => setCustomFilename(event.target.value)}
             placeholder={`invoice-${invoice.invoice_number || "export"}`}
             maxLength={120}
-            aria-label="Custom invoice PDF filename"
+            aria-label="Custom invoice download filename"
           />
           <small>Leave blank to use the invoice number or a default name.</small>
         </label>
         <div className="invoice-actions">
-          <button type="button" className="btn-secondary" onClick={addLineItem}>+ Add line item</button>
-          <button type="button" className="btn-primary" onClick={downloadPdf} disabled={loading || invoice.line_items.length === 0 || invoice.line_items.some((li) => !li.description.trim() || Number(li.amount) <= 0)}>
-            {loading ? "Generating…" : "Download invoice PDF"}
+
+          <button type="button" className="btn-secondary" onClick={downloadCsv} disabled={exportDisabled}>Download CSV</button>
+          <button type="button" className="btn-primary" onClick={downloadPdf} disabled={exportDisabled}>
+            {operation === "pdf" ? "Preparing PDF…" : "Download invoice PDF"}
           </button>
         </div>
       </div>
 
-      <label htmlFor="invoice-file">Or parse an existing file (PDF, PNG, JPEG, WebP)</label>
+      <label htmlFor="invoice-file">Import an existing invoice (PDF, CSV or image)</label>
       <input
         id="invoice-file"
+        disabled={loading}
         type="file"
-        accept=".pdf,image/png,image/jpeg,image/webp,image/jpg"
+        accept=".pdf,.csv,image/png,image/jpeg,image/webp,image/jpg,image/tiff,image/bmp"
         onChange={(e) => setFile(e.target.files?.[0] ?? null)}
       />
 
       <div className="invoice-actions">
-        <button type="button" className="btn-primary" onClick={parseUpload} disabled={loading || !file}>
-          {loading ? "Processing…" : "Extract structured data"}
+        <button type="button" className="btn-secondary" onClick={parseUpload} disabled={loading || !file}>
+          {operation === "import" ? "Processing…" : "Import invoice"}
         </button>
       </div>
 
@@ -231,40 +265,15 @@ export default function InvoiceImportPanel({ onStatus, onError }: Props) {
       {parseResult && invoice.line_items.length > 0 && (
         <details className="invoice-structured parsed-invoice-details">
           <summary>Review parsed details</summary>
-          <h3>Structured data (editable)</h3>
+          <p className="muted">
+            This preview reflects the changes you made above.
+          </p>
           <div className="invoice-fields">
-            <label>
-              Invoice #
-              <input
-                value={invoice.invoice_number ?? ""}
-                onChange={(e) => updateField("invoice_number", e.target.value || null)}
-              />
-            </label>
-            <label>
-              Date
-              <input
-                value={invoice.invoice_date ?? ""}
-                onChange={(e) => updateField("invoice_date", e.target.value || null)}
-              />
-            </label>
-            <label>
-              Vendor
-              <input
-                value={invoice.vendor_name ?? ""}
-                onChange={(e) => updateField("vendor_name", e.target.value || null)}
-              />
-            </label>
-            <label>
-              Bill to
-              <input
-                value={invoice.bill_to ?? ""}
-                onChange={(e) => updateField("bill_to", e.target.value || null)}
-              />
-            </label>
-            <label>
-              Currency
-              <input value={invoice.currency} onChange={(e) => updateField("currency", e.target.value)} />
-            </label>
+            <div><strong>Invoice #</strong><span>{invoice.invoice_number ?? "—"}</span></div>
+            <div><strong>Date</strong><span>{invoice.invoice_date ?? "—"}</span></div>
+            <div><strong>Vendor</strong><span>{invoice.vendor_name ?? "—"}</span></div>
+            <div><strong>Bill to</strong><span>{invoice.bill_to ?? "—"}</span></div>
+            <div><strong>Currency</strong><span>{invoice.currency}</span></div>
           </div>
 
           <table className="invoice-table">
@@ -277,36 +286,18 @@ export default function InvoiceImportPanel({ onStatus, onError }: Props) {
             <tbody>
               {invoice.line_items.map((li, idx) => (
                 <tr key={`${li.description}-${idx}`}>
-                  <td>
-                    <input
-                      value={li.description}
-                      onChange={(e) => {
-                        const next = [...invoice.line_items];
-                        next[idx] = { ...li, description: e.target.value };
-                        updateField("line_items", next);
-                      }}
-                    />
-                  </td>
-                  <td>
-                    <input
-                      value={li.amount}
-                      onChange={(e) => {
-                        const next = [...invoice.line_items];
-                        next[idx] = { ...li, amount: e.target.value };
-                        updateField("line_items", next);
-                      }}
-                    />
-                  </td>
+                  <td>{li.description || "—"}</td>
+                  <td>{li.amount} {invoice.currency}</td>
                 </tr>
               ))}
             </tbody>
           </table>
 
-          {invoice.total && <p className="invoice-total">Total: {invoice.total} {invoice.currency}</p>}
+          <p className="invoice-total">Total: {total.toFixed(2)} {invoice.currency}</p>
 
           <details className="invoice-preview">
             <summary>Extracted text preview</summary>
-            <pre>{parseResult?.extracted_text_preview}</pre>
+            <pre>{parseResult.extracted_text_preview}</pre>
           </details>
         </details>
       )}

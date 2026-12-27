@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
 from app.invoice.schemas import ParsedLineItem, ParseInvoiceResult, StructuredInvoice, TaxBreakdownItem
@@ -11,94 +13,70 @@ _CURRENCY_SYMBOLS = {"$": "USD", "€": "EUR", "£": "GBP", "₹": "INR", "¥": 
 _CURRENCY_CODE = re.compile(r"\b(USD|EUR|GBP|INR|JPY|CAD|AUD|CHF|SGD)\b", re.I)
 
 _INV_NUM = re.compile(
-    r"(?:(?:invoice|bill)\s*(?:#|no\.?|number)?[:\s;,.]*)([A-Z0-9][A-Z0-9\-_/]{2,24})",
+    r"\b(?:invoice|bill)\b[ \t]*(?:(?:#|no\b\.?|number\b)[: \t;,.]*(?:\n[ \t]*)?|"
+    r"[: \t]+(?=[A-Z0-9\-_/]*\d))(?!invoice\b|date\b|due\b)([A-Z0-9][A-Z0-9\-_/]{2,24})",
     re.I,
 )
+_MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*"
 _DATE = re.compile(
     r"\b(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|"
-    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+\d{4})\b",
+    rf"{_MONTH}\s+\d{{1,2}},?\s+\d{{4}}|\d{{1,2}}\s+{_MONTH}\s+\d{{4}})\b",
     re.I,
 )
 _VENDOR = re.compile(r"(?:from|vendor|seller|supplier)[:\s]+(.{2,80})", re.I)
-_BILL_TO = re.compile(r"(?:bill\s*to|billed\s*to|customer)[:\s]+(.{2,120})", re.I)
+_BILL_TO = re.compile(
+    r"\b(?:bill\s*to|billed\s*to|customer)\b[: \t]*(?:\n[ \t]*)?"
+    r"(?![ \t]*(?:payment\s+method|place\s+of\s+supply|\|))([^\n|]{2,120})",
+    re.I,
+)
 
 # Recognized currency markers that can prefix an amount, e.g. "Rs. 799.00", "$1,234.56", "INR 498.00".
 # "Rs[.,]?" tolerates OCR misreading the period in "Rs." as a comma ("Rs,"), which happens often
 # enough with small/antialiased screenshot text to be worth handling explicitly.
 _CURRENCY_PREFIX = r"(?:Rs[.,]?|INR|USD|EUR|GBP|[\$€£₹])"
+_MONEY = rf"(?:{_CURRENCY_PREFIX}\s*)?\d[\d,]*[.,]\d{{2}}"
 
 # description ... amount  OR  amount description  OR  qty x unit = total
-_LINE_DESC_AMT = re.compile(
-    r"^(.{2,80}?)\s+([\d,]+[.,]\d{2})\s*$",
-)
-_LINE_AMT_DESC = re.compile(
-    r"^([\d,]+[.,]\d{2})\s+(.{2,80}?)\s*$",
-)
+_LINE_DESC_AMT = re.compile(rf"^(.{{1,500}}?)\s+({_MONEY})$", re.I)
+_LINE_AMT_DESC = re.compile(rf"^({_MONEY})\s+(.{{1,500}}?)$", re.I)
 _LINE_QTY = re.compile(
-    r"^(.{2,60}?)\s+(\d+(?:\.\d+)?)\s*x\s*([\d,]+[.,]\d{2})\s*=\s*([\d,]+[.,]\d{2})\s*$",
+    rf"^(.{{1,500}}?)\s+(\d+(?:\.\d+)?)\s*[x×]\s*({_MONEY})\s*=\s*({_MONEY})$",
     re.I,
 )
-# description, optional qty, then one or more currency-prefixed amounts (e.g. unit price + line total).
-# Handles rows like: "Wireless Mouse 1 Rs. 799.00 Rs. 799.00"
-_LINE_GENERIC = re.compile(
-    rf"^(.{{2,80}}?)\s+(?:(\d+(?:\.\d+)?)\s+)?"
-    rf"((?:{_CURRENCY_PREFIX}?\s*[\d,]+[.,]\d{{2}}\s*){{1,3}})$",
-    re.I,
-)
-_AMOUNT_TOKEN = re.compile(rf"{_CURRENCY_PREFIX}?\s*[\d,]+[.,]\d{{2}}", re.I)
 
 _TOTAL = re.compile(
-    rf"(?:grand\s*)?total\s*(?:\([^)]*\))?\s*:?\s*{_CURRENCY_PREFIX}?\s*([\d,]+[.,]\d{{2}})",
-    re.I,
+    rf"^(?:grand\s*)?total\s*(?:\([^)]*\))?\s*:?\s*({_MONEY})",
+    re.I | re.M,
 )
 _SUBTOTAL = re.compile(
     rf"sub\s*total\s*(?:\([^)]*\))?\s*:?\s*{_CURRENCY_PREFIX}?\s*([\d,]+[.,]\d{{2}})",
     re.I,
 )
-_TAX = re.compile(
-    rf"(?:tax|vat|(?:c|s|i)?gst)\s*(?:\d+(?:\.\d+)?\s*%)?\s*"
-    rf"(?:\([^)]*\))?\s*:?\s*{_CURRENCY_PREFIX}?\s*([\d,]+[.,]\d{{2}})",
-    re.I,
-)
-_TAX_COMPONENT_LINE = re.compile(
-    rf"^\s*(?P<label>(?:CGST|SGST|IGST)(?:\s+\d+(?:\.\d+)?\s*%)?)\s*:?\s*"
-    rf"(?:{_CURRENCY_PREFIX}\s*)?(?P<amount>[\d,]+[.,]\d{{2}})\s*$",
+_TAX_LINE = re.compile(
+    rf"^(?P<label>(?:CGST|SGST|IGST|GST|VAT|(?:Total\s+)?Tax)"
+    rf"(?:\s*\(?\d+(?:\.\d+)?\s*%\)?)?)\s*:?\s*(?P<amount>{_MONEY})$",
     re.I,
 )
 
 _SKIP_LINE = re.compile(
-    r"^(invoice|bill\s*to|ship\s*to|description|qty|quantity|amount|unit\s*price|subtotal|grand\s*total|total|tax|vat|(?:c|s|i)?gst|notes?|payment)\b",
+    r"^(invoice|bill\s*to|ship\s*to|description|qty|quantity|amount|unit\s*price|sub\s*total|grand\s*total|total|tax|vat|(?:c|s|i)?gst|notes?|payment)\b",
     re.I,
 )
 
 # Receipt/OCR table rows with a quantity, unit price, and line amount.
 _RECEIPT_ITEM_ROW = re.compile(
-    rf"^(?P<description>.+?)\s+(?P<quantity>\d+(?:\.\d+)?)\s+"
-    rf"(?P<unit_price>(?:{_CURRENCY_PREFIX}\s*)?[\d,]+[.,]\d{{2}})\s+"
-    rf"(?P<amount>(?:{_CURRENCY_PREFIX}\s*)?[\d,]+[.,]\d{{2}})\s*$",
+    rf"^(?P<description>.{{1,500}}?)\s+(?P<quantity>\d+(?:\.\d+)?)\s+"
+    rf"(?P<unit_price>{_MONEY})\s+(?P<amount>{_MONEY})$",
     re.I,
 )
 
-_DEDUP_STRIP_AMOUNT = re.compile(rf"{_CURRENCY_PREFIX}\s*[\d,]+\.\d{{2}}", re.I)
-_DEDUP_STRIP_BARE_AMOUNT = re.compile(r"\b[\d,]+\.\d{2}\b")
-_DEDUP_SEPARATORS = re.compile(r"[\u2014\u2013|]")  # em dash, en dash, pipe
-_DEDUP_TRAILING_QTY = re.compile(r"\s+\d+(?:\.\d+)?$")
 
-
-def _normalize_desc_for_dedup(desc: str) -> str:
-    """Collapse different renderings of the same line item to one dedup key.
-
-    The same row can show up as "Wireless Mouse" (clean match), "Wireless Mouse 1 Rs. 799.00"
-    (qty/price still embedded by a looser pattern), or "Wireless Mouse — 1 — Rs. 799.00" (the
-    pdfplumber table-cell fallback, dash-joined) — all for the identical item. Without
-    normalizing first, each rendering gets its own dedup key and the same item is added 2-3 times.
-    """
-    s = _DEDUP_STRIP_AMOUNT.sub("", desc)
-    s = _DEDUP_STRIP_BARE_AMOUNT.sub("", s)
-    s = _DEDUP_SEPARATORS.sub(" ", s)
-    s = re.sub(r"\s+", " ", s).strip()
-    s = _DEDUP_TRAILING_QTY.sub("", s).strip()
-    return s.lower()
+def _has_table_header(line: str) -> bool:
+    return bool(
+        re.search(r"\b(?:item|description)\b", line, re.I)
+        and re.search(r"\b(?:qty|quantity)\b", line, re.I)
+        and re.search(r"\b(?:price|amount)\b", line, re.I)
+    )
 
 
 def _to_decimal(raw: str) -> Decimal | None:
@@ -147,107 +125,65 @@ def _first_match(pattern: re.Pattern[str], text: str) -> str | None:
 
 
 def _parse_line_items(lines: list[str]) -> list[ParsedLineItem]:
-    items: list[ParsedLineItem] = []
-    seen: set[str] = set()
-    # Currency-prefixed token, e.g. "Rs. 799.00" — requires the prefix (used only to *detect*
-    # whether a line has 2+ separately-tagged amounts, distinct from _AMOUNT_TOKEN which allows
-    # the prefix to be optional when actually extracting values).
-    currency_tagged_token = re.compile(rf"{_CURRENCY_PREFIX}\s*[\d,]+\.\d{{2}}", re.I)
-
+    # pdfplumber may emit both plain text and a pipe-delimited table for the
+    # same rows. Only deduplicate *between* renderings: two purchases with
+    # identical names and prices in a single table are both real items.
+    plain: list[ParsedLineItem] = []
+    table: list[ParsedLineItem] = []
+    numbered = any(_has_table_header(line) and line.startswith("#") for line in lines)
     for raw in lines:
-        line = raw.strip()
+        line = re.sub(r"\s*\|\s*", " ", raw).strip()
         if not line or _SKIP_LINE.match(line):
             continue
+        quantity = unit_price = None
+        if match := _LINE_QTY.fullmatch(line) or _RECEIPT_ITEM_ROW.fullmatch(line):
+            desc, qty, rate, amount = match.groups()
+            quantity = float(qty)
+            unit_price = _to_decimal(rate)
+        elif match := _LINE_DESC_AMT.fullmatch(line):
+            desc, amount = match.groups()
+        elif match := _LINE_AMT_DESC.fullmatch(line):
+            amount, desc = match.groups()
+        else:
+            continue
+        if numbered:
+            desc = re.sub(r"^\d+[.)]?\s+", "", desc)
+        desc = " ".join(desc.split())
+        value = _to_decimal(amount)
+        if not desc or not value or value <= 0:
+            continue
+        destination = table if "|" in raw else plain
+        destination.append(ParsedLineItem(
+            description=desc, quantity=quantity, unit_price=unit_price, amount=value
+        ))
 
-        # Rows with 2+ currency-tagged amounts (e.g. "Item 1 Rs. 799.00 Rs. 799.00" — unit price
-        # and line total both tagged) are unambiguous; check this before the older patterns below,
-        # since those patterns can greedily swallow the whole row into the description group.
-        if len(currency_tagged_token.findall(line)) >= 2:
-            m = _LINE_GENERIC.match(line)
-            if m:
-                desc, qty_s, amounts_blob = m.groups()
-                tokens = [t.group(0) for t in _AMOUNT_TOKEN.finditer(amounts_blob)]
-                if tokens:
-                    amt = _to_decimal(tokens[-1])
-                    unit_price = _to_decimal(tokens[0]) if len(tokens) > 1 else None
-                    desc = desc.replace("|", "").strip()
-                    if amt and amt > 0 and desc:
-                        key = f"{_normalize_desc_for_dedup(desc)}:{amt}"
-                        if key not in seen:
-                            seen.add(key)
-                            items.append(
-                                ParsedLineItem(
-                                    description=desc,
-                                    quantity=float(qty_s) if qty_s else None,
-                                    unit_price=unit_price,
-                                    amount=amt,
-                                )
-                            )
+    counts = Counter((item.description.casefold(), item.amount) for item in plain)
+    for item in table:
+        key = (item.description.casefold(), item.amount)
+        if counts[key]:
+            counts[key] -= 1
+        else:
+            plain.append(item)
+    return plain
+
+
+def _invoice_dates(text: str) -> tuple[str | None, str | None]:
+    def normalize(value: str | None) -> str | None:
+        if not value or not re.search(r"[A-Za-z]", value):
+            return value
+        for fmt in ("%d %b %Y", "%d %B %Y", "%b %d %Y", "%B %d %Y"):
+            try:
+                return datetime.strptime(value.replace(",", ""), fmt).date().isoformat()
+            except ValueError:
                 continue
+        return value
 
-        m = _LINE_QTY.match(line)
-        if m:
-            desc, qty_s, unit_s, amt_s = m.groups()
-            amt = _to_decimal(amt_s)
-            if amt and amt > 0:
-                key = f"{_normalize_desc_for_dedup(desc)}:{amt}"
-                if key not in seen:
-                    seen.add(key)
-                    items.append(
-                        ParsedLineItem(
-                            description=desc.strip(),
-                            quantity=float(qty_s),
-                            unit_price=_to_decimal(unit_s),
-                            amount=amt,
-                        )
-                    )
-            continue
-
-        m = _LINE_DESC_AMT.match(line)
-        if m:
-            desc, amt_s = m.groups()
-            amt = _to_decimal(amt_s)
-            if amt and amt > 0 and not _TOTAL.match(line):
-                key = f"{_normalize_desc_for_dedup(desc)}:{amt}"
-                if key not in seen:
-                    seen.add(key)
-                    items.append(ParsedLineItem(description=desc.strip(), amount=amt))
-            continue
-
-        m = _LINE_AMT_DESC.match(line)
-        if m:
-            amt_s, desc = m.groups()
-            amt = _to_decimal(amt_s)
-            if amt and amt > 0:
-                key = f"{_normalize_desc_for_dedup(desc)}:{amt}"
-                if key not in seen:
-                    seen.add(key)
-                    items.append(ParsedLineItem(description=desc.strip(), amount=amt))
-            continue
-
-        # Single currency-prefixed amount with a quantity, e.g. "Item 1 Rs. 799.00"
-        m = _LINE_GENERIC.match(line)
-        if m:
-            desc, qty_s, amounts_blob = m.groups()
-            tokens = [t.group(0) for t in _AMOUNT_TOKEN.finditer(amounts_blob)]
-            if not tokens:
-                continue
-            amt = _to_decimal(tokens[-1])
-            unit_price = _to_decimal(tokens[0]) if len(tokens) > 1 else None
-            if amt and amt > 0:
-                key = f"{_normalize_desc_for_dedup(desc)}:{amt}"
-                if key not in seen:
-                    seen.add(key)
-                    items.append(
-                        ParsedLineItem(
-                            description=desc.strip(),
-                            quantity=float(qty_s) if qty_s else None,
-                            unit_price=unit_price,
-                            amount=amt,
-                        )
-                    )
-
-    return items[:30]
+    labeled_due = re.search(rf"\bDue(?:\s+Date)?\s*:?\s*{_DATE.pattern}", text, re.I)
+    due = labeled_due.group(1) if labeled_due else None
+    dates = _DATE.findall(text)
+    if len(dates) >= 2 and re.search(r"invoice\s+date\s+due\s+date", text, re.I):
+        due = dates[1]
+    return normalize(dates[0] if dates else None), normalize(due)
 
 
 def _prepare_receipt_table_lines(lines: list[str]) -> tuple[list[str], bool]:
@@ -261,9 +197,7 @@ def _prepare_receipt_table_lines(lines: list[str]) -> tuple[list[str], bool]:
         (
             index
             for index, line in enumerate(lines)
-            if re.search(r"\bitem\b", line, re.I)
-            and re.search(r"\b(?:qty|quantity)\b", line, re.I)
-            and re.search(r"\b(?:price|amount)\b", line, re.I)
+            if _has_table_header(line)
         ),
         None,
     )
@@ -294,13 +228,18 @@ def _prepare_receipt_table_lines(lines: list[str]) -> tuple[list[str], bool]:
         return fragments
 
     for line in lines[header_index + 1 : end_index]:
+        if _has_table_header(line):
+            continue
+        if "|" in line:
+            # A second table rendering is handled by _parse_line_items.
+            return lines, True
         match = _RECEIPT_ITEM_ROW.match(line)
         if not match:
             # Ignore a repeated table header, but retain otherwise unpriced text as
             # a likely wrapped description line. OCR divider artifacts are handled
             # separately so they do not contaminate the last real product name.
-            if re.search(r"\bitem\b", line, re.I) and re.search(r"\b(?:qty|quantity|price|amount)\b", line, re.I):
-                continue
+            if _LINE_DESC_AMT.fullmatch(line) or _LINE_AMT_DESC.fullmatch(line):
+                return lines, True
             pending_description.append(line.strip())
             continue
 
@@ -349,9 +288,7 @@ def _infer_receipt_vendor(lines: list[str]) -> str | None:
         (
             index
             for index, line in enumerate(lines)
-            if re.search(r"\bitem\b", line, re.I)
-            and re.search(r"\b(?:qty|quantity)\b", line, re.I)
-            and re.search(r"\b(?:price|amount)\b", line, re.I)
+            if _has_table_header(line)
         ),
         None,
     )
@@ -414,7 +351,7 @@ def parse_invoice_text(
     warnings: list[str] | None = None,
 ) -> ParseInvoiceResult:
     warnings = list(warnings or [])
-    normalized = text.replace("\r", "\n")
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     # Tesseract commonly turns a small ₹ glyph into a lowercase "n" (as in
     # "n1,499.00"). Only replace it when it directly prefixes a money value,
     # never in ordinary prose such as vendor names or descriptions.
@@ -425,59 +362,53 @@ def parse_invoice_text(
     total_text = re.sub(
         r"(?im)^(\s*grand\s*total)\s+\d{1,3}\s+(?=(?:₹\s*)?[\d,]+[.,]\d{2}\s*$)",
         r"\1 ",
-        normalized,
+        re.sub(r"(?im)^\s*sub\s*\ntotal\b", "Subtotal", normalized.replace("|", " ")),
     )
     lines = [ln.strip() for ln in normalized.split("\n") if ln.strip()]
     item_parse_lines, has_item_table = _prepare_receipt_table_lines(lines)
 
     currency = _detect_currency(normalized)
     invoice_number = _first_match(_INV_NUM, normalized)
-    invoice_date = _first_match(_DATE, normalized)
+    if not invoice_number:
+        invoice_number = _first_match(
+            re.compile(r"(?im)^invoice\s+(?:no\.?|number|#)\s+invoice\s+date[^\n]*\n([\w/-]+)"),
+            normalized,
+        )
+    invoice_date, due_date = _invoice_dates(normalized)
     vendor_name = _first_match(_VENDOR, normalized)
     if vendor_name is None and has_item_table:
         vendor_name = _infer_receipt_vendor(lines)
     bill_to = _first_match(_BILL_TO, normalized)
+    if not bill_to:
+        bill_to = _first_match(
+            re.compile(r"(?im)^bill\s+to\s+payment\s+method[^\n]*\n(.+?)\s+(?:UPI|cash|card|credit|debit|bank)\b"),
+            normalized,
+        )
 
     line_items = _parse_line_items(item_parse_lines)
 
-    # Table rows from pdfplumber use " | ". OCR table detection can be inconsistent and only
-    # insert "|" on some rows, but this still helps recover rows the line-by-line parser missed.
-    existing_keys = {f"{_normalize_desc_for_dedup(i.description)}:{i.amount}" for i in line_items}
-    for line in item_parse_lines:
-        if " | " in line and not _SKIP_LINE.match(line):
-            cells = [c.strip() for c in line.split("|")]
-            if len(cells) >= 2:
-                # last cell often amount; strip currency words/symbols, not just $ and ₹
-                amt = _to_decimal(cells[-1])
-                if amt and amt > 0:
-                    desc = " — ".join(cells[:-1])[:120]
-                    key = f"{_normalize_desc_for_dedup(desc)}:{amt}"
-                    if desc and key not in existing_keys:
-                        existing_keys.add(key)
-                        line_items.append(ParsedLineItem(description=desc, amount=amt))
-
     subtotal = _to_decimal(_first_match(_SUBTOTAL, normalized) or "")
-    # Preserve separate GST components for the attachment/PDF, while keeping a
-    # single aggregate tax value for arithmetic validation.
-    tax_breakdown: list[TaxBreakdownItem] = []
+    # "Total tax" is an aggregate, often printed after the GST breakdown.
+    # Repeated footer cells in extracted tables must not double any charge.
+    tax_lines: dict[str, Decimal] = {}
     for line in lines:
-        match = _TAX_COMPONENT_LINE.match(line)
-        if not match:
-            continue
-        amount = _to_decimal(match.group("amount"))
-        if amount is not None and amount >= 0:
-            tax_breakdown.append(
-                TaxBreakdownItem(
-                    label=re.sub(r"\s+", " ", match.group("label")).strip(),
-                    amount=amount,
-                )
-            )
-    tax_values = [_to_decimal(m.group(1)) for m in _TAX.finditer(normalized)]
-    tax = (
-        sum((component.amount for component in tax_breakdown), start=Decimal("0"))
-        if tax_breakdown
-        else sum((value for value in tax_values if value is not None), start=Decimal("0")) or None
-    )
+        match = _TAX_LINE.fullmatch(line.replace("|", " ").strip())
+        if match:
+            label = " ".join(match.group("label").upper().replace("(", "").replace(")", "").split())
+            amount = _to_decimal(match.group("amount"))
+            if amount is not None:
+                tax_lines[label] = amount
+    tax_breakdown = [
+        TaxBreakdownItem(label=label, amount=amount)
+        for label, amount in tax_lines.items()
+        if label.startswith(("CGST", "SGST", "IGST"))
+    ]
+    if tax_breakdown:
+        tax = sum((component.amount for component in tax_breakdown), Decimal(0))
+    elif "TOTAL TAX" in tax_lines:
+        tax = tax_lines["TOTAL TAX"]
+    else:
+        tax = sum(tax_lines.values(), Decimal(0)) if tax_lines else None
     total_matches = [_to_decimal(m.group(1)) for m in _TOTAL.finditer(total_text)]
     total_matches = [t for t in total_matches if t is not None]
     total = total_matches[-1] if total_matches else None
@@ -491,7 +422,7 @@ def parse_invoice_text(
 
     item_sum = sum((item.amount for item in line_items), start=Decimal("0"))
     if line_items and total is None:
-        total = item_sum
+        total = item_sum + (tax or Decimal("0"))
     elif line_items and total is not None:
         # When OCR mangles the subtotal label, item arithmetic can recover it
         # safely if the independently read tax and grand total agree exactly.
@@ -532,7 +463,7 @@ def parse_invoice_text(
     invoice = StructuredInvoice(
         invoice_number=invoice_number,
         invoice_date=invoice_date,
-        due_date=None,
+        due_date=due_date,
         vendor_name=vendor_name,
         bill_to=bill_to,
         currency=currency,

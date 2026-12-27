@@ -1,6 +1,8 @@
-import { apiFetch } from "../lib/api";
+import AuthLayout from "../components/AuthLayout";
+import { apiFetch, errorDetail } from "../lib/api";
 import { FormEvent, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
+import { PASSWORD_RULE_TEXT, validatePassword } from "../lib/password";
 
 export default function ForgotPasswordPage() {
   const navigate = useNavigate();
@@ -27,7 +29,7 @@ export default function ForgotPasswordPage() {
       });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
-        throw new Error(data.detail || "Failed to request password reset code");
+        throw new Error(errorDetail(data, "Failed to request password reset code"));
       }
       const data = (await res.json()) as { verification_code_preview?: string | null };
       setCodePreview(data.verification_code_preview ?? null);
@@ -50,8 +52,9 @@ export default function ForgotPasswordPage() {
       return;
     }
 
-    if (newPassword.length < 8) {
-      setError("Password must be at least 8 characters long");
+    const passwordProblem = validatePassword(newPassword);
+    if (passwordProblem) {
+      setError(passwordProblem);
       return;
     }
 
@@ -68,7 +71,7 @@ export default function ForgotPasswordPage() {
       });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
-        throw new Error(data.detail || "Failed to reset password");
+        throw new Error(errorDetail(data, "Failed to reset password"));
       }
       setStep("complete");
     } catch (err) {
@@ -79,10 +82,8 @@ export default function ForgotPasswordPage() {
   }
 
   return (
-    <div className="auth-page">
-      <div className="auth-card">
+    <AuthLayout>
         <div className="auth-brand">
-          <span className="brand-mark">FM</span>
           {step === "request" && (
             <>
               <h1>Forgot password</h1>
@@ -103,8 +104,8 @@ export default function ForgotPasswordPage() {
           )}
         </div>
 
-        {error && <p className="error-text">{error}</p>}
-        {info && <p className="status-text">{info}</p>}
+        {error && <p className="error-text" role="alert">{error}</p>}
+        {info && <p className="status-text" role="status">{info}</p>}
 
         {step === "request" && (
           <form onSubmit={handleRequestCode} className="auth-form">
@@ -145,10 +146,13 @@ export default function ForgotPasswordPage() {
               onChange={(e) => setCode(e.target.value)}
               placeholder="e.g. 123456"
               autoComplete="one-time-code"
+              inputMode="numeric"
+              pattern="[0-9]{4,16}"
+              maxLength={16}
               required
             />
 
-            <label htmlFor="newPassword">New Password (min 8 chars)</label>
+            <label htmlFor="newPassword">New Password</label>
             <input
               id="newPassword"
               type="password"
@@ -157,7 +161,10 @@ export default function ForgotPasswordPage() {
               autoComplete="new-password"
               required
               minLength={8}
+              maxLength={128}
+              aria-describedby="new-password-rule"
             />
+            <small id="new-password-rule" className="muted">{PASSWORD_RULE_TEXT}</small>
 
             <label htmlFor="confirmPassword">Confirm New Password</label>
             <input
@@ -168,6 +175,7 @@ export default function ForgotPasswordPage() {
               autoComplete="new-password"
               required
               minLength={8}
+              maxLength={128}
             />
 
             <button type="submit" className="btn-primary" disabled={loading} style={{ marginTop: "1.25rem" }}>
@@ -179,6 +187,9 @@ export default function ForgotPasswordPage() {
               className="btn-secondary"
               onClick={() => {
                 setStep("request");
+                setCode("");
+                setNewPassword("");
+                setConfirmPassword("");
                 setCodePreview(null);
                 setError(null);
                 setInfo(null);
@@ -205,7 +216,6 @@ export default function ForgotPasswordPage() {
             </button>
           </div>
         )}
-      </div>
-    </div>
+    </AuthLayout>
   );
 }

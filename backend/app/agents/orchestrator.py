@@ -57,7 +57,10 @@ def run_turn(
             "retrieved_profile_memory": "profile_memory",
         }.get(source, "specialist")
         result.metadata.setdefault("execution_path", execution_path)
-        result.metadata.update(calculate_confidence([result], rag_context=rag_context))
+        # Multi-specialist workflows already score the full set of observations,
+        # including failures. Re-scoring the final reply loses that evidence.
+        if "confidence" not in result.metadata:
+            result.metadata.update(calculate_confidence([result], rag_context=rag_context))
         return result
 
     # Explicit saved-profile questions are answered only from retrieved context.
@@ -129,19 +132,11 @@ def run_turn(
     if chosen is None:
         chosen = classify_agent(user_message)
 
-    if chosen == AgentName.BUDGET_PLANNER:
-        res = budget_planner.run(user_id, user_message, db, rag_context=rag_context)
-        res.metadata = {**res.metadata, "source": res.metadata.get("source", "rules")}
-        return _finalize(res)
-    if chosen == AgentName.INVOICE_GENERATOR:
-        res = invoice_generator.run(user_id, user_message, db, rag_context=rag_context)
-        res.metadata = {**res.metadata, "source": "rules"}
-        return _finalize(res)
-    if chosen == AgentName.INVESTMENT_ANALYSER:
-        res = investment_analyser.run(user_id, user_message, db, rag_context=rag_context)
-        res.metadata = {**res.metadata, "source": "rules"}
-        return _finalize(res)
-
-    res = budget_planner.run(user_id, user_message, db, rag_context=rag_context)
-    res.metadata = {**res.metadata, "source": res.metadata.get("source", "rules")}
+    specialist = {
+        AgentName.BUDGET_PLANNER: budget_planner,
+        AgentName.INVOICE_GENERATOR: invoice_generator,
+        AgentName.INVESTMENT_ANALYSER: investment_analyser,
+    }[chosen]
+    res = specialist.run(user_id, user_message, db, rag_context=rag_context)
+    res.metadata.setdefault("source", "rules")
     return _finalize(res)

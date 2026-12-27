@@ -47,6 +47,10 @@ class EmailVerificationAndResetTests(unittest.TestCase):
     def setUpClass(cls):
         from app.config import settings
         cls._orig_mock = settings.email_mock_mode
+        cls._orig_google = settings.auth_allow_mock_google
+        cls._orig_env = settings.app_env
+        settings.app_env = "test"
+        settings.auth_allow_mock_google = True
         settings.email_mock_mode = True
         Base.metadata.create_all(bind=engine)
         app.dependency_overrides[get_db] = override_get_db
@@ -57,6 +61,8 @@ class EmailVerificationAndResetTests(unittest.TestCase):
     def tearDownClass(cls):
         from app.config import settings
         settings.email_mock_mode = cls._orig_mock
+        settings.auth_allow_mock_google = cls._orig_google
+        settings.app_env = cls._orig_env
         app.dependency_overrides.pop(get_db, None)
         Base.metadata.drop_all(bind=engine)
 

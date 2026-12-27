@@ -377,7 +377,7 @@ def run_agentic_turn(
 
     metadata = {
         "source": "agentic",
-        "plan_steps": str(len(observations)),
+        "plan_steps": str(len(plan.steps)),
         "planned_agents": ",".join(step.agent.value for step in plan.steps),
         "agents_executed": ",".join(executed),
         "plan_goal": plan.goal[:200],

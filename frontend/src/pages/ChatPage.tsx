@@ -1,4 +1,5 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { ArrowUp, ArrowUpRight, ChartPie, ChevronDown, FileText, Menu, PanelLeft, Sparkles, TrendingUp, Wallet, X } from "lucide-react";
 import { Link } from "react-router-dom";
 import ChatComposerMenu from "../components/ChatComposerMenu";
 import ChatSidebar from "../components/ChatSidebar";
@@ -10,11 +11,29 @@ import {
   authHeaders,
   cleanAssistantText,
   parseInvoiceWarnings,
+  readApiError,
   type ChatMessage,
   type ChatResponse,
   type Conversation,
   type StructuredInvoice,
 } from "../lib/api";
+
+const STARTERS = [
+  { title: "Plan a budget", icon: Wallet, agent: "budget_planner", prompt: "Help me plan a monthly budget based on my income and spending." },
+  { title: "Review spending", icon: ChartPie, agent: "budget_planner", prompt: "Summarize my spending by category this month." },
+  { title: "Check my portfolio", icon: TrendingUp, agent: "investment_analyser", prompt: "Show my portfolio and unrealized profit or loss." },
+  { title: "Create an invoice", icon: FileText, agent: "invoice_generator", prompt: "Create an invoice for " },
+];
+const MAX_MESSAGE_LENGTH = 8000;
+let tempMessageSequence = 0;
+
+function nextTempMessageId(prefix: string): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  tempMessageSequence += 1;
+  return `${prefix}-${Date.now()}-${tempMessageSequence}`;
+}
 
 const AGENTS = [
   { value: "", label: "Auto" },
@@ -98,8 +117,17 @@ function readTransactionCsvAttachment(metadata?: Record<string, string> | null):
 }
 
 export default function ChatPage() {
-  const { token } = useAuth();
+  const { token, user } = useAuth();
+  const [collapsed, setCollapsed] = useState(false);
+  const [historyBusy, setHistoryBusy] = useState(false);
+  const [historyError, setHistoryError] = useState(false);
+  const selection = useRef(0);
+  const listVersion = useRef(0);
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const activeRef = useRef<string | null>(null);
   const threadRef = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const messagesAbortRef = useRef<AbortController | null>(null);
   const shouldAutoScrollRef = useRef(true);
 
   const [conversations, setConversations] = useState<Conversation[]>([]);
@@ -116,22 +144,53 @@ export default function ChatPage() {
 
   const loadConversations = useCallback(async () => {
     if (!token) return;
-    const res = await apiFetch("/api/conversations", { headers: authHeaders(token) });
-    if (!res.ok) return;
-    const data = (await res.json()) as Conversation[];
-    setConversations(data);
+    const version = ++listVersion.current;
+    try {
+      const res = await apiFetch("/api/conversations", { headers: authHeaders(token) });
+      if (!res.ok) {
+        setError(await readApiError(res, "Could not load your conversations."));
+        return;
+      }
+      const data = (await res.json()) as Conversation[];
+      if (version === listVersion.current) setConversations(data);
+    } catch {
+      setError("Could not load your conversations. Check your connection and try again.");
+    }
   }, [token]);
 
   const loadMessages = useCallback(
     async (sessionId: string) => {
       if (!token) return;
-      const res = await apiFetch(`/api/conversations/${sessionId}/messages`, {
-        headers: authHeaders(token),
-      });
-      if (!res.ok) return;
-      const data = (await res.json()) as ChatMessage[];
-      setMessages(data);
-      shouldAutoScrollRef.current = true;
+      messagesAbortRef.current?.abort();
+      const controller = new AbortController();
+      messagesAbortRef.current = controller;
+      setHistoryBusy(true);
+      setHistoryError(false);
+
+      try {
+        const res = await apiFetch(`/api/conversations/${sessionId}/messages`, {
+          headers: authHeaders(token),
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        if (!res.ok) {
+          throw new Error(await readApiError(res, "Could not load this conversation."));
+        }
+        const data = (await res.json()) as ChatMessage[];
+        if (controller.signal.aborted) return;
+        setMessages(data);
+        shouldAutoScrollRef.current = true;
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        setHistoryError(true);
+        setError(
+          err instanceof Error && err.name !== "AbortError"
+            ? err.message
+            : "Could not load this conversation.",
+        );
+      } finally {
+        if (!controller.signal.aborted) setHistoryBusy(false);
+      }
     },
     [token],
   );
@@ -140,10 +199,34 @@ export default function ChatPage() {
     void loadConversations();
   }, [loadConversations]);
 
+  useEffect(() => () => { messagesAbortRef.current?.abort(); }, []);
+
   useEffect(() => {
-    if (activeSessionId) void loadMessages(activeSessionId);
-    else setMessages([]);
-  }, [activeSessionId, loadMessages]);
+    if (!sidebarOpen) return;
+    const main = document.querySelector("main");
+    main?.setAttribute("inert", "");
+    document.querySelector<HTMLButtonElement>(".mobile-close")?.focus();
+    const close = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setSidebarOpen(false);
+    };
+    const media = window.matchMedia("(min-width: 861px)");
+    const resize = () => setSidebarOpen(false);
+    media.addEventListener("change", resize);
+    document.addEventListener("keydown", close);
+    return () => {
+      main?.removeAttribute("inert");
+      document.removeEventListener("keydown", close);
+      media.removeEventListener("change", resize);
+      menuButton.current?.focus();
+    };
+  }, [sidebarOpen]);
+
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }, [input]);
 
   useEffect(() => {
     if (!shouldAutoScrollRef.current) return;
@@ -163,7 +246,14 @@ export default function ChatPage() {
 
   async function startNewChat() {
     if (!token) return;
+    selection.current++;
+    messagesAbortRef.current?.abort();
+    activeRef.current = null;
+    setHistoryBusy(false);
+    setHistoryError(false);
+    setLoading(false);
     setActiveSessionId(null);
+    setAgent("");
     setMessages([]);
     setInput("");
     setError(null);
@@ -172,7 +262,15 @@ export default function ChatPage() {
   }
 
   async function selectConversation(id: string) {
+    if (id === activeRef.current && !historyError) return;
+    selection.current++;
+    activeRef.current = id;
+    setAgent("");
+    setMessages([]);
+    setInput("");
+    setLoading(false);
     setActiveSessionId(id);
+    void loadMessages(id);
     setError(null);
     setStatus(null);
     shouldAutoScrollRef.current = true;
@@ -180,15 +278,22 @@ export default function ChatPage() {
 
   async function deleteConversation(id: string) {
     if (!token) return;
-    await apiFetch(`/api/conversations/${id}`, {
-      method: "DELETE",
-      headers: authHeaders(token),
-    });
-    if (activeSessionId === id) {
-      setActiveSessionId(null);
-      setMessages([]);
+    setError(null);
+    setStatus(null);
+    try {
+      const response = await apiFetch(`/api/conversations/${id}`, {
+        method: "DELETE",
+        headers: authHeaders(token),
+      });
+      if (!response.ok) {
+        throw new Error(await readApiError(response, "Could not delete this chat."));
+      }
+      if (activeRef.current === id) void startNewChat();
+      await loadConversations();
+      setStatus("Chat deleted.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not delete this chat.");
     }
-    await loadConversations();
   }
 
   async function renameConversation(id: string, title: string): Promise<boolean> {
@@ -202,7 +307,7 @@ export default function ChatPage() {
         headers: authHeaders(token),
         body: JSON.stringify({ title: cleanedTitle }),
       });
-      if (!response.ok) throw new Error(await response.text());
+      if (!response.ok) throw new Error(await readApiError(response, "Could not rename chat."));
       await loadConversations();
       setStatus("Chat renamed.");
       return true;
@@ -215,13 +320,15 @@ export default function ChatPage() {
   async function sendMessage(userText: string, agentOverride?: string) {
     if (!token || !userText.trim() || loading) return;
 
+    const origin = selection.current;
     const trimmed = userText.trim();
     setError(null);
+    setStatus(null);
     setLoading(true);
     shouldAutoScrollRef.current = true;
 
     const optimisticUser: ChatMessage = {
-      id: `tmp-${Date.now()}`,
+      id: nextTempMessageId("user"),
       role: "user",
       content: trimmed,
       agent: null,
@@ -229,6 +336,7 @@ export default function ChatPage() {
     };
     setMessages((prev) => [...prev, optimisticUser]);
 
+    let committed = false;
     try {
       const payload: Record<string, unknown> = { message: trimmed };
       const chosenAgent = agentOverride ?? agent;
@@ -240,17 +348,19 @@ export default function ChatPage() {
         headers: authHeaders(token),
         body: JSON.stringify(payload),
       });
-      if (!res.ok) throw new Error(await res.text());
+      if (!res.ok) throw new Error(await readApiError(res, "Message could not be sent."));
 
       const data = (await res.json()) as ChatResponse;
+      committed = true;
+      if (selection.current !== origin) {
+        if (data.session_id && data.session_id === activeRef.current) void loadMessages(data.session_id);
+        void loadConversations();
+        return;
+      }
       const assistantText = cleanAssistantText(data.reply) || data.reply;
 
-      if (data.session_id && data.session_id !== activeSessionId) {
-        setActiveSessionId(data.session_id);
-      }
-
       const assistantMsg: ChatMessage = {
-        id: `tmp-${Date.now() + 1}`,
+        id: nextTempMessageId("assistant"),
         role: "assistant",
         content: assistantText,
         agent: data.agent,
@@ -260,21 +370,31 @@ export default function ChatPage() {
       setMessages((prev) => [...prev, assistantMsg]);
 
       if (data.session_id) {
-        await loadMessages(data.session_id);
+        activeRef.current = data.session_id;
+        setActiveSessionId(data.session_id);
       }
-      await loadConversations();
+      // History refreshes are best-effort once the turn is committed, so a
+      // sidebar failure cannot remove a message the backend already saved.
+      void loadConversations();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Send failed");
-      setMessages((prev) => prev.filter((m) => m.id !== optimisticUser.id));
-      throw err;
+      if (selection.current !== origin) return;
+      if (!committed) {
+        setMessages((prev) => prev.filter((m) => m.id !== optimisticUser.id));
+        setError(err instanceof Error ? err.message : "Send failed");
+        throw err;
+      }
+      setStatus("Your message was saved, but the conversation list could not be refreshed.");
     } finally {
-      setLoading(false);
+      if (selection.current === origin) {
+        setLoading(false);
+        requestAnimationFrame(() => composerRef.current?.focus());
+      }
     }
   }
 
   async function onSend(e: FormEvent) {
     e.preventDefault();
-    if (!input.trim() || loading) return;
+    if (!input.trim() || loading || importBusy || historyBusy || historyError) return;
     const userText = input.trim();
     setInput("");
     try {
@@ -301,7 +421,7 @@ export default function ChatPage() {
         headers: authHeaders(token),
         body: JSON.stringify({ title: `Invoice: ${source}`.slice(0, 200) }),
       });
-      if (!createRes.ok) throw new Error(await createRes.text());
+      if (!createRes.ok) throw new Error(await readApiError(createRes, "Could not create a conversation."));
       const created = (await createRes.json()) as Conversation;
       sessionId = created.id;
       createdSessionId = created.id;
@@ -320,7 +440,7 @@ export default function ChatPage() {
           warnings,
         }),
       });
-      if (!res.ok) throw new Error(await res.text());
+      if (!res.ok) throw new Error(await readApiError(res, "Could not save the invoice attachment."));
       savedMessage = (await res.json()) as ChatMessage;
     } catch (err) {
       // Do not leave an empty sidebar conversation behind if saving a first
@@ -335,7 +455,8 @@ export default function ChatPage() {
     }
 
     setMessages((previous) => [...previous, savedMessage]);
-    if (sessionId !== activeSessionId) setActiveSessionId(sessionId);
+    activeRef.current = sessionId;
+    setActiveSessionId(sessionId);
     shouldAutoScrollRef.current = true;
     // The attachment is already saved; a failed sidebar refresh must not undo
     // or falsely report failure for the persisted conversation event.
@@ -361,7 +482,7 @@ export default function ChatPage() {
         headers: authHeaders(token),
         body: JSON.stringify({ title: `CSV import: ${source}`.slice(0, 200) }),
       });
-      if (!createRes.ok) throw new Error(await createRes.text());
+      if (!createRes.ok) throw new Error(await readApiError(createRes, "Could not create a conversation."));
       const created = (await createRes.json()) as Conversation;
       sessionId = created.id;
       createdSessionId = created.id;
@@ -388,7 +509,7 @@ export default function ChatPage() {
           sample_errors: sampleErrors.slice(0, 10),
         }),
       });
-      if (!res.ok) throw new Error(await res.text());
+      if (!res.ok) throw new Error(await readApiError(res, "Could not save the CSV attachment."));
       savedMessage = (await res.json()) as ChatMessage;
     } catch (err) {
       if (createdSessionId) {
@@ -401,14 +522,21 @@ export default function ChatPage() {
     }
 
     setMessages((previous) => [...previous, savedMessage]);
-    if (sessionId !== activeSessionId) setActiveSessionId(sessionId);
+    activeRef.current = sessionId;
+    setActiveSessionId(sessionId);
     shouldAutoScrollRef.current = true;
     void loadConversations().catch(() => undefined);
   }
 
+  const empty = !activeSessionId && !messages.length && !loading;
+  const busy = loading || importBusy || historyBusy || historyError;
+  const title = conversations.find(c => c.id === activeSessionId)?.title;
+  const name = user?.display_name?.trim().split(/\s+/)[0];
   return (
-    <div className={`app-shell ${sidebarOpen ? "sidebar-open" : ""}`}>
+    <div className={`app-shell ${sidebarOpen ? "sidebar-open" : ""} ${collapsed ? "collapsed" : ""}`}>
       <ChatSidebar
+        onClose={() => setSidebarOpen(false)}
+        importing={importBusy}
         conversations={conversations}
         activeId={activeSessionId}
         onSelect={(id) => {
@@ -423,66 +551,36 @@ export default function ChatPage() {
         onRename={renameConversation}
       />
 
-      <main className="chat-main">
+      <main className={`chat-main ${empty ? "is-empty" : ""}`}>
         <header className="chat-header">
           <div className="chat-header-left">
-            <button
-              type="button"
-              className="sidebar-toggle"
-              aria-label="Open conversations"
-              onClick={() => setSidebarOpen(true)}
-            >
-              ☰
-            </button>
-            <div>
-              <h2>{activeSessionId ? "Conversation" : "New chat"}</h2>
-              <p className="muted">Ask about budget, investments, or invoices</p>
-            </div>
+            <button ref={menuButton} type="button" className="sidebar-toggle" aria-label="Open conversations" aria-expanded={sidebarOpen} aria-controls="chat-sidebar" onClick={() => setSidebarOpen(true)}><Menu/></button>
+            <button type="button" className="collapse-button" aria-label={collapsed ? "Show sidebar" : "Hide sidebar"} aria-expanded={!collapsed} aria-controls="chat-sidebar" onClick={() => setCollapsed(!collapsed)}><PanelLeft/></button>
+            <h2>{title || (activeSessionId ? "Conversation" : "New chat")}</h2>
           </div>
-          <div className="chat-header-actions">
-            <select
-              value={agent}
-              onChange={(e) => setAgent(e.target.value)}
-              className="agent-select"
-              aria-label="Agent"
-            >
-              {AGENTS.map((a) => (
-                <option key={a.value || "auto"} value={a.value}>
-                  {a.label}
-                </option>
-              ))}
-            </select>
-            <Link to="/settings" className="btn-secondary sm">
-              Settings
-            </Link>
-          </div>
+          <Link className="studio-link" to="/settings#invoices"><FileText/>Invoice Studio</Link>
         </header>
 
-        <div className="chat-thread" ref={threadRef} onScroll={handleThreadScroll}>
-          {messages.length === 0 && !loading && (
-            <div className="chat-empty">
-              <h3>How can I help today?</h3>
-              <p>
-                Try: &ldquo;How is Microsoft stock doing?&rdquo; or use <strong>+</strong> to upload an
-                invoice or import a CSV.
-              </p>
-            </div>
-          )}
-
+        <div className="chat-thread" ref={threadRef} onScroll={handleThreadScroll} aria-label="Conversation">
+          {empty && <div className="chat-empty">
+            <h1>{name ? `Hello, ${name}.` : "Hello there."}<br/><em>How can I help?</em></h1>
+          </div>}
+          {historyBusy && <p className="muted" role="status">Loading conversation…</p>}
+          {historyError && activeSessionId && <button className="btn-secondary" onClick={() => void selectConversation(activeSessionId)}>Try again</button>}
           {messages.map((m) => {
             const importedInvoice = m.role === "user" ? readImportedInvoice(m.metadata) : null;
             const invoiceWarnings = importedInvoice ? parseInvoiceWarnings(m.metadata?.warnings) : [];
             const importedCsv = m.role === "user" ? readTransactionCsvAttachment(m.metadata) : null;
             return (
               <div key={m.id} className={`bubble-row ${m.role}`}>
-                <div className={`bubble ${m.role}`}>
+                <div className={`bubble ${m.role} ${importedCsv || importedInvoice ? "attachment" : ""}`}>
                   {m.role === "assistant" && m.agent && (
                     <span className="agent-badge">{m.agent.replace(/_/g, " ")}</span>
                   )}
                   {importedInvoice && (
                     <div className="invoice-attachment-card">
                       <div className="invoice-attachment-header">
-                        <span className="invoice-attachment-icon" aria-hidden="true">▤</span>
+                        <span className="invoice-attachment-icon" aria-hidden="true"><FileText/></span>
                         <div className="invoice-attachment-file">
                           <strong>{m.metadata?.filename || "Invoice file"}</strong>
                           <small>
@@ -549,10 +647,10 @@ export default function ChatPage() {
                   {importedCsv && (
                     <div className="csv-attachment-card">
                       <div className="invoice-attachment-header">
-                        <span className="invoice-attachment-icon" aria-hidden="true">▤</span>
+                        <span className="invoice-attachment-icon" aria-hidden="true"><FileText/></span>
                         <div className="invoice-attachment-file">
                           <strong>{importedCsv.filename}</strong>
-                          <small>TRANSACTION CSV · saved to transaction history</small>
+                          <small>Transaction CSV · {importedCsv.importedCount > 0 ? "Saved to history" : "No new transactions"}</small>
                         </div>
                       </div>
                       <div className="csv-attachment-summary">
@@ -632,8 +730,8 @@ export default function ChatPage() {
                       <p className="csv-attachment-caption">{m.content}</p>
                     </div>
                   )}
-                  {!importedCsv && <p>{m.content}</p>}
-                  {m.role === "assistant" && m.metadata && <InvoiceExportActions metadata={m.metadata} />}
+                  {!importedCsv && !importedInvoice && <p>{m.content}</p>}
+                  {(m.role === "assistant" || importedInvoice) && m.metadata?.invoice_payload && <InvoiceExportActions metadata={m.metadata} />}
                   {m.role === "assistant" && m.metadata && (
                     <MessageMetadata metadata={m.metadata} />
                   )}
@@ -644,7 +742,7 @@ export default function ChatPage() {
 
           {loading && (
             <div className="bubble-row assistant">
-              <div className="bubble assistant typing">
+              <div className="bubble assistant typing" role="status" aria-label="Preparing reply">
                 <span />
                 <span />
                 <span />
@@ -653,16 +751,19 @@ export default function ChatPage() {
           )}
         </div>
 
-        {(error || status) && (
+        <div className="composer-area">
+        {(error || status || importBusy) && (
           <div className="chat-feedback">
-            {status && <p className="chat-status">{status}</p>}
-            {error && <p className="chat-error">{error}</p>}
+            {importBusy ? <p role="status">Processing file…</p> : <button type="button" aria-label="Dismiss" onClick={() => {setError(null);setStatus(null);}}><X/></button>}
+            {status && <p className="chat-status" role="status">{status}</p>}
+            {error && <p className="chat-error" role="alert">{error}</p>}
           </div>
         )}
 
         <form className="chat-composer" onSubmit={onSend}>
+          <div className="composer-controls">
           <ChatComposerMenu
-            disabled={loading || importBusy}
+            disabled={busy}
             activeSessionId={activeSessionId}
             messages={messages}
             onImportStatus={setStatus}
@@ -671,23 +772,43 @@ export default function ChatPage() {
             onInvoiceImported={onInvoiceImported}
             onTransactionsImported={onTransactionsImported}
           />
+          <label className="agent-control">
+            <Sparkles/>
+            <select value={agent} onChange={e => setAgent(e.target.value)} aria-label="Agent">
+              {AGENTS.map(a => <option key={a.value} value={a.value}>{a.value ? a.label : "Auto"}</option>)}
+            </select>
+            <ChevronDown/>
+          </label>
+          </div>
           <textarea
-            disabled={loading || importBusy}
+            ref={composerRef}
+            disabled={busy}
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="Message FinMate…"
+            placeholder="Ask FinMate about your finances…"
             rows={1}
+            maxLength={MAX_MESSAGE_LENGTH}
+            aria-label="Message FinMate"
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 void onSend(e);
               }
             }}
           />
-          <button type="submit" className="btn-primary" disabled={loading || importBusy || !input.trim()}>
-            Send
+          <button type="submit" className="btn-primary" aria-label="Send message" disabled={busy || !input.trim()}>
+            <ArrowUp/>
           </button>
         </form>
+        {empty && <div className="starters">
+          {STARTERS.map(({title, icon: Icon, agent, prompt}) =>
+            <button type="button" key={agent+title} disabled={busy} onClick={() => {
+              setAgent(agent);
+              setInput(prompt);
+              composerRef.current?.focus();
+            }}><Icon/><span>{title}</span><ArrowUpRight/></button>)}
+        </div>}
+        </div>
       </main>
       {sidebarOpen && (
         <button

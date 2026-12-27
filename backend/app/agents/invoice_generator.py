@@ -12,8 +12,10 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.agents.budget_planner import _expense_window
+from app.agents.text_utils import strip_specialist_observations
 from app.agents.types import AgentName, AgentResult
-from app.db.models import MemoryChunk, Transaction
+from app.db.models import ChatMessage, ChatSession, MemoryChunk, Transaction
 from app.config import settings
 from app.invoice.parse_invoice import parse_invoice_text
 from app.invoice.schemas import ParsedLineItem, StructuredInvoice, TaxBreakdownItem
@@ -39,14 +41,21 @@ _EXPLICIT_ITEM_CLAUSE = re.compile(
     r"\s*(?:each|per\s+(?:unit|item))?",
     re.I,
 )
+_CLIENT_PREFIX = re.compile(
+    r"\binvoice\s+(?:for|to)\s+(?P<client>[^:;\n]{1,100}):\s*"
+    r"(?!\s*\d+(?:\.\d+)?\s*(?:units?|items?)?\s*(?:at|@|x|×))",
+    re.I,
+)
+_TAX_RATE = re.compile(
+    r"\b(?:(\d+(?:\.\d+)?)\s*%\s*(?:tax|gst|vat)\b|"
+    r"(?:tax|gst|vat)\s*(?:(?:at|of)\s+)?(\d+(?:\.\d+)?)\s*%)",
+    re.I,
+)
 
 
 def _extract_original_request(message: str) -> str:
     """Remove verified specialist observations before parsing invoice input."""
-    marker = "\n\n[Verified specialist observations]"
-    if marker in message:
-        return message.split(marker, 1)[0].strip()
-    return message.strip()
+    return strip_specialist_observations(message)
 
 
 def _wants_invoice_output(request: str) -> bool:
@@ -67,16 +76,10 @@ def _wants_invoice_output(request: str) -> bool:
 def _wants_expense_invoice(request: str) -> bool:
     """Require explicit invoice-generation intent before creating an expense PDF."""
     return bool(
-        re.search(
-            r"\b(?:generate|create|make|draft|prepare|produce|build)\b.{0,55}"
-            r"\b(?:an?\s+)?(?:expense\s+)?invoice\b",
-            request,
-            re.I,
-        )
-        or re.search(r"\b(?:expense|spending|transaction)\s+invoice\b", request, re.I)
+        re.search(r"\b(?:expense|spending|transaction)\s+invoice\b", request, re.I)
         or re.search(r"\binvoice[- ]style\s+report\b", request, re.I)
         or re.search(
-            r"\binvoice\b.{0,35}\b(?:for|from)\b.{0,30}\b(?:my|our|recent|recorded)\s+"
+            r"\binvoice\b.{0,35}\b(?:for|from|using|based on)\b.{0,30}\b"
             r"(?:expenses?|spending|transactions?)\b",
             request,
             re.I,
@@ -113,7 +116,9 @@ def _parse_simple_lines(message: str) -> list[dict[str, str]]:
     # Commas/semicolons separate compact line items. Keep "and" within a
     # description (for example, "design and development") unless the preceding
     # segment is already a complete description+amount pair.
-    comma_parts = re.split(r",(?!\d)|;", cleaned, flags=re.I)
+    cleaned = _TAX_RATE.sub("", cleaned)
+    cleaned = re.sub(r"\s+(?:with|plus|including|and|apply|add)\s*(?=[.,;!\n]|$)", "", cleaned, flags=re.I)
+    comma_parts = re.split(r",(?!\d)|[;\n]", cleaned, flags=re.I)
     conjunction_parts: list[str] = []
     for comma_part in comma_parts:
         and_parts = re.split(r"\s+and\s+", comma_part, flags=re.I)
@@ -152,7 +157,7 @@ def _parse_simple_lines(message: str) -> list[dict[str, str]]:
     items: list[dict[str, str]] = []
     for part in parts:
         text = part.strip().rstrip(".!?")
-        if not text:
+        if not text or re.match(r"^(?:subtotal|total|tax|vat|(?:c|i|s)?gst|due|date)\b", text, re.I):
             continue
         m = _AMOUNT_LINE.match(text)
         if m:
@@ -181,6 +186,30 @@ def _parse_simple_lines(message: str) -> list[dict[str, str]]:
     return items
 
 
+_QUANTITY_FIRST = re.compile(
+    r"(?P<lead>^|[:,;]\s*|\b(?:for|and|plus|include|invoice)\s+)"
+    r"(?P<qty>\d+(?:\.\d+)?)\s+(?P<item>[A-Z][^,;:.\n]{0,85}?)\s+"
+    r"(?:at|@)\s*(?=(?:INR|Rs\.?|USD|EUR|GBP|₹|\$|€|£)?\s*\d)",
+    re.I | re.M,
+)
+
+
+def _normalize_quantity_first(message: str) -> str:
+    """Convert '2 keyboards at INR 1000' into the existing item-first grammar."""
+    def reorder(match: re.Match[str]) -> str:
+        item = match["item"].strip()
+        if re.fullmatch(r"units?|items?", item, re.I) or re.search(r"\b(?:at|and|for)\b", item, re.I):
+            return match[0]
+        lead = match["lead"]
+        if lead.strip().lower() == "for":
+            lead = ": "
+        elif lead.strip().lower() == "invoice":
+            lead = "invoice: "
+        return f"{lead}{item} {match['qty']} @ "
+
+    return _QUANTITY_FIRST.sub(reorder, message)
+
+
 def _count_explicit_item_clauses(message: str) -> int:
     """Count quantity/unit-price clauses so a partially parsed invoice is never exported."""
     pattern = re.compile(
@@ -189,7 +218,7 @@ def _count_explicit_item_clauses(message: str) -> int:
         r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?",
         re.I,
     )
-    return sum(1 for _ in pattern.finditer(message))
+    return sum(1 for _ in pattern.finditer(_normalize_quantity_first(message)))
 
 
 def _explicit_items_from_request(message: str) -> list[ParsedLineItem]:
@@ -227,13 +256,11 @@ def _explicit_items_from_request(message: str) -> list[ParsedLineItem]:
 
 def _tax_from_rate(message: str, subtotal: Decimal) -> Decimal | None:
     """Calculate tax only when the request explicitly states a percentage."""
-    match = re.search(r"\b(\d+(?:\.\d+)?)\s*%\s*(?:tax|gst|vat)\b", message, re.I)
-    if not match:
-        match = re.search(r"\b(?:tax|gst|vat)\s+(?:at|of)\s*(\d+(?:\.\d+)?)\s*%", message, re.I)
+    match = _TAX_RATE.search(message)
     if not match:
         return None
     try:
-        rate = Decimal(match.group(1))
+        rate = Decimal(match.group(1) or match.group(2))
     except InvalidOperation:
         return None
     if rate < 0 or rate > 100:
@@ -258,6 +285,8 @@ def _extract_parties_and_due_date(message: str) -> tuple[str | None, str | None,
     if parties:
         vendor = parties.group(1).strip(" ,.")
         bill_to = parties.group(2).strip(" ,.")
+    elif client := _CLIENT_PREFIX.search(message):
+        bill_to = client.group("client").strip()
     due = None
     due_days = re.search(r"\bdue\s+(\d{1,3})\s+days?\s+from\s+today\b", message, re.I)
     if due_days:
@@ -415,6 +444,35 @@ def _invoice_from_memory_text(text: str) -> StructuredInvoice | None:
 
 def _invoice_from_recent_upload(db: Session, user_id: UUID) -> StructuredInvoice | None:
     """Load the most recent parsable saved invoice when the user refers to an upload."""
+    if "chat_session_id" in db.info:
+        session_id = db.info["chat_session_id"]
+        if not session_id:
+            return None
+        # Read the exact attachment rather than trying to parse a truncated
+        # memory snippet. Old or other-session evidence must not fill gaps.
+        metadata = db.scalar(
+            select(ChatMessage.metadata_)
+            .join(ChatSession)
+            .where(
+                ChatSession.user_id == user_id,
+                ChatSession.id == session_id,
+                ChatMessage.role == "user",
+                ChatMessage.metadata_["source"].as_string() == "invoice_import",
+            )
+            .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
+            .limit(1)
+        )
+        if not metadata:
+            return None
+        try:
+            invoice = StructuredInvoice.model_validate_json(metadata.get("invoice_payload", ""))
+            warnings = json.loads(metadata.get("warnings", "[]"))
+        except (TypeError, ValueError):
+            return None
+        if warnings:
+            caution = "OCR extraction warnings: " + "; ".join(str(w) for w in warnings[:10])
+            invoice.notes = "\n".join(filter(None, (invoice.notes, caution)))
+        return invoice if invoice.line_items else None
     try:
         rows = db.scalars(
             select(MemoryChunk)
@@ -442,78 +500,47 @@ def _invoice_from_recent_upload(db: Session, user_id: UUID) -> StructuredInvoice
 
 def _structured_from_message(message: str) -> StructuredInvoice | None:
     """Parse explicit item clauses first, then pasted OCR/PDF text and simple lines."""
-    explicit_items = _explicit_items_from_request(message)
-    expected_item_clauses = _count_explicit_item_clauses(message)
-    if expected_item_clauses and len(explicit_items) != expected_item_clauses:
-        # Do not fall through to a looser parser that could export only a subset
-        # of a multi-item natural-language request.
+    message = _normalize_quantity_first(message)
+    vendor, bill_to, due_date = _extract_parties_and_due_date(message)
+    item_text = message
+    if bill_to and ":" in message:
+        # Drop the party header only, leaving any per-item colons intact.
+        header = re.search(rf"\b(?:for|to)\s+{re.escape(bill_to)}\s*:\s*", message, re.I)
+        if header:
+            item_text = message[header.end():]
+
+    items = _explicit_items_from_request(item_text)
+    expected_item_clauses = _count_explicit_item_clauses(item_text)
+    if expected_item_clauses and len(items) != expected_item_clauses:
         return None
-    if explicit_items:
-        subtotal = sum((item.amount for item in explicit_items), start=Decimal("0"))
-        tax = _tax_from_rate(message, subtotal)
-        vendor, bill_to, due_date = _extract_parties_and_due_date(message)
-        return StructuredInvoice(
-            vendor_name=vendor,
-            bill_to=bill_to,
-            due_date=due_date,
-            currency=_detect_currency(message),
-            line_items=explicit_items,
-            subtotal=subtotal,
-            tax=tax,
-            total=subtotal + (tax or Decimal("0")),
-        )
+    if not items:
+        simple = _parse_simple_lines(item_text)
+        # Prefer the document parser for pasted invoice text. Do not treat a
+        # document's subtotal, tax and grand total as additional purchases.
+        if not simple or re.search(r"(?im)^\s*(?:(?:sub\s*total|grand\s*total|total)\b|invoice\s*#)", message):
+            result = parse_invoice_text(message, source_type="text", filename="chat-message.txt")
+            if result.invoice.line_items:
+                return result.invoice
+        items = [ParsedLineItem(description=x["description"], amount=Decimal(x["amount"])) for x in simple]
+    if not items:
+        return None
 
-    simple = _parse_simple_lines(message)
-    explicit_multi_item_plus = bool(re.search(r"\bplus\b", message, re.I)) and len(simple) >= 2
-    explicit_client_invoice = bool(
-        re.search(r"\binvoice\s+(?:a\s+)?client\s+for\b", message, re.I)
+    subtotal = sum((item.amount for item in items), start=Decimal("0"))
+    tax = _tax_from_rate(message, subtotal)
+    return StructuredInvoice(
+        vendor_name=vendor,
+        bill_to=bill_to,
+        due_date=due_date,
+        currency=_detect_currency(message),
+        line_items=items,
+        subtotal=subtotal,
+        tax=tax,
+        total=subtotal + (tax or Decimal("0")),
     )
-    if simple and (
-        len(message.strip()) < 80
-        or explicit_multi_item_plus
-        or explicit_client_invoice
-    ):
-        line_items = [ParsedLineItem(description=x["description"], amount=Decimal(x["amount"])) for x in simple]
-        total = sum((i.amount for i in line_items), start=Decimal("0"))
-        return StructuredInvoice(
-            line_items=line_items,
-            subtotal=total,
-            total=total,
-            currency=_detect_currency(message),
-        )
-
-    result = parse_invoice_text(message, source_type="text", filename="chat-message.txt")
-    if result.invoice.line_items:
-        return result.invoice
-
-    if simple:
-        line_items = [ParsedLineItem(description=x["description"], amount=Decimal(x["amount"])) for x in simple]
-        total = sum((i.amount for i in line_items), start=Decimal("0"))
-        return StructuredInvoice(
-            line_items=line_items,
-            subtotal=total,
-            total=total,
-            currency=_detect_currency(message) if _detect_currency(message) != "USD" else result.invoice.currency,
-        )
-    return None
 
 
 def _expense_reporting_window(request: str | None) -> tuple[date, date, str]:
-    """Resolve the requested period for expense-backed invoice summaries."""
-    today = date.today()
-    if request and re.search(
-        r"\b(?:previous|prior|last|most recent complete)\s+(?:full\s+)?calendar\s+month\b|"
-        r"\bmonth before (?:it|this)\b",
-        request,
-        re.I,
-    ):
-        this_month_start = date(today.year, today.month, 1)
-        end = this_month_start - timedelta(days=1)
-        start = date(end.year, end.month, 1)
-        label = f"previous calendar month ({start.isoformat()} to {end.isoformat()})"
-        return start, end, label
-    start = today - timedelta(days=30)
-    return start, today, f"last 30 days ({start.isoformat()} to {today.isoformat()})"
+    return _expense_window(request or "", date.today())
 
 
 def _expense_invoice_from_transactions(
@@ -634,8 +661,7 @@ def _format_reply(
 
     if allow_export:
         prose = (
-            "Structured invoice data extracted. Review the fields below, then generate a PDF from Settings "
-            "(Invoice import) or POST /api/invoices/pdf/structured with this payload.\n\n"
+            "Review this draft, then download it as a PDF or CSV.\n\n"
             + "\n".join(lines)
         )
         intent = "create_invoice"
@@ -731,9 +757,8 @@ def run(
         # into the structured payload and consumed by both PDF and CSV export.
         # Preserve a source invoice number when reviewing an uploaded invoice.
         if invoice.invoice_number and invoice.invoice_number.strip():
-            inv_id = invoice.invoice_number.strip().lstrip("#").upper()[:24]
-        else:
-            invoice.invoice_number = inv_id
+            inv_id = invoice.invoice_number.strip().lstrip("#")
+        invoice.invoice_number = inv_id
 
         # Invoice generation is intentionally deterministic here. The structured
         # invoice object is the source of truth for PDF/CSV export artifacts; using
@@ -804,8 +829,7 @@ def run(
         )
 
     upload_hint = (
-        "Upload a PDF or image invoice in Settings → Invoice import, paste line items like:\n"
-        "  1200 Website design\n  400 SEO audit, or import transactions first if you want an expense summary."
+        "Try “Create an invoice for Acme: Website design 1200, Hosting 300” or open Settings → Invoice Studio."
     )
     reply = (
         "[AGENT: INVOICE]\n\n"

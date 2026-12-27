@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { API_BASE_URL, apiFetch, apiUrl, authHeaders, authHeadersMultipart, cleanAssistantText, parseInvoiceWarnings, REFRESH_TOKEN_KEY, TOKEN_KEY } from "./api";
+import { API_BASE_URL, apiFetch, apiUrl, authHeaders, authHeadersMultipart, cleanAssistantText, normalizeApiBase, parseInvoiceWarnings, REFRESH_TOKEN_KEY, TOKEN_KEY } from "./api";
 
 
 const storage = new Map<string, string>();
@@ -27,6 +27,14 @@ describe("API helpers", () => {
   it("builds API URLs for local and separately hosted deployments", () => {
     expect(apiUrl("/api/health")).toBe(API_BASE_URL + "/api/health");
     expect(apiUrl("api/health")).toBe(API_BASE_URL + "/api/health");
+  });
+
+  it("normalizes configured API hosts without forcing localhost onto HTTPS", () => {
+    expect(normalizeApiBase("")).toBe("");
+    expect(normalizeApiBase("127.0.0.1:8000/")).toBe("http://127.0.0.1:8000");
+    expect(normalizeApiBase("localhost:8000")).toBe("http://localhost:8000");
+    expect(normalizeApiBase("https://api.example.com/")).toBe("https://api.example.com");
+    expect(normalizeApiBase("api.example.com")).toBe("https://api.example.com");
   });
 
   it("refreshes an expired access token, rotates the refresh token, and retries once", async () => {
@@ -108,6 +116,23 @@ describe("API helpers", () => {
     expect(requests).toHaveLength(2);
     expect(requests.some((request) => request.url === apiUrl("/api/auth/refresh"))).toBe(false);
     expect(new Headers(requests[1].init?.headers).get("Authorization")).toBe("Bearer rotated-by-other-tab");
+  });
+
+  it.each([200, 401])("ignores a late refresh response (%s) after an account change", async status => {
+    vi.stubGlobal("localStorage", localStorageMock);
+    storage.set(TOKEN_KEY, "old-access");
+    storage.set(REFRESH_TOKEN_KEY, "old-refresh");
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) !== apiUrl("/api/auth/refresh")) return new Response(null, { status: 401 });
+      storage.set(TOKEN_KEY, "different-account");
+      storage.set(REFRESH_TOKEN_KEY, "different-refresh");
+      return jsonResponse({ access_token: "late-access", refresh_token: "late-refresh" }, status);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await apiFetch("/api/transactions", { headers: authHeaders("old-access") });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(storage.get(TOKEN_KEY)).toBe("different-account");
+    expect(storage.get(REFRESH_TOKEN_KEY)).toBe("different-refresh");
   });
 
   it("clears stored auth when the refresh token is invalid", async () => {

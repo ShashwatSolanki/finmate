@@ -92,6 +92,17 @@ Important backend settings include:
 
 Secrets should be supplied through environment variables rather than committed to Git. The checked-in `.env.example` enables mock email for local development so registration can be exercised without SMTP; it is not for real users. Never enable mock email or mock Google authentication outside isolated tests/development. Production and staging require a non-placeholder JWT secret of at least 32 characters, real email delivery, shared Redis rate limiting, an explicit HTTPS-only `CORS_ORIGINS` allowlist, and mock Google auth disabled. Startup validation rejects incomplete staging/production configuration.
 
+### Google sign-in
+
+There are two supported paths:
+
+1. **Local demo (no Google account needed).** In `frontend/.env`, leave `VITE_GOOGLE_CLIENT_ID` blank and set `VITE_DEMO_GOOGLE=true`. Use the Vite development server and set `AUTH_ALLOW_MOCK_GOOGLE=true` in `backend/.env` for an isolated local or test environment. Both switches default to off. Staging and production reject demo credentials.
+2. **Real Google sign-in.** Create an OAuth 2.0 **Web application** client in Google Cloud Console. Add `http://localhost:5173` and `http://127.0.0.1:5173` to **Authorized JavaScript origins** for local development, and the deployed HTTPS origin for staging/production. Put the same client ID in both places:
+   - `backend/.env`: `GOOGLE_CLIENT_ID=...apps.googleusercontent.com`
+   - `frontend/.env`: `VITE_GOOGLE_CLIENT_ID=...apps.googleusercontent.com`
+
+The API verifies the ID token audience against `GOOGLE_CLIENT_ID`, so mismatched client IDs produce a 401. Vite embeds `VITE_GOOGLE_CLIENT_ID` at build time: restart `npm run dev` after changing it, and rebuild static deployments. If the button does not appear, check the browser console and confirm the Google script is not blocked.
+
 ### Deploying a free staging environment
 
 See [Free-tier staging](free-staging.md) for the Render Blueprint, Neon/PostgreSQL and Upstash/Redis setup, Resend configuration, cost limitations, and isolated regression checklist. The staging profile intentionally disables local Qwen and semantic embeddings to fit free-instance memory limits; it is not feature-equivalent to the full local AI configuration.
