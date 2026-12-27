@@ -1,13 +1,15 @@
 import csv
 import hashlib
 import io
+import re
 import uuid
 from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints, ValidationError
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
@@ -17,12 +19,14 @@ from app.db.session import get_db
 
 router = APIRouter()
 
+Currency = Annotated[str, StringConstraints(strip_whitespace=True, to_upper=True, pattern=r"^[A-Za-z]{3,8}$")]
+
 
 class TransactionCreate(BaseModel):
-    amount: Decimal = Field(..., description="Negative for expense, positive for income if you use that convention")
-    currency: str = "USD"
-    category: str | None = None
-    description: str | None = None
+    amount: Decimal = Field(..., max_digits=14, decimal_places=2, description="Negative for expense, positive for income")
+    currency: Currency = "USD"
+    category: str | None = Field(default=None, max_length=64, pattern=r"^[^\x00]*$")
+    description: str | None = Field(default=None, pattern=r"^[^\x00]*$")
     occurred_on: date
 
 
@@ -82,22 +86,23 @@ class MonthlySummary(BaseModel):
 def monthly_summary(
     year: int = Query(..., ge=2000, le=2100),
     month: int = Query(..., ge=1, le=12),
-    currency: str | None = Query(default=None, min_length=3, max_length=8),
+    currency: Currency | None = Query(default=None),
     db: Session = Depends(get_db),
     current: User = Depends(get_current_user),
 ) -> MonthlySummary:
+    start = date(year, month, 1)
+    end = date(year + month // 12, month % 12 + 1, 1)
     filters = (
         Transaction.user_id == current.id,
-        func.extract("year", Transaction.occurred_on) == year,
-        func.extract("month", Transaction.occurred_on) == month,
+        Transaction.occurred_on >= start,
+        Transaction.occurred_on < end,
     )
+    # Legacy transactions may have untrimmed or mixed-case currency values.
+    currency_key = func.upper(func.coalesce(func.nullif(func.trim(Transaction.currency), ""), "USD"))
     if currency:
         resolved_currency = currency.strip().upper()
     else:
-        currencies = {
-            str(value or "USD").upper()
-            for value in db.scalars(select(Transaction.currency).where(*filters).distinct()).all()
-        }
+        currencies = db.scalars(select(currency_key).where(*filters).distinct().limit(2)).all()
         if len(currencies) > 1:
             raise HTTPException(
                 status_code=422,
@@ -108,7 +113,7 @@ def monthly_summary(
     total = db.scalar(
         select(func.coalesce(func.sum(case((Transaction.amount < 0, -Transaction.amount), else_=0)), 0)).where(
             *filters,
-            func.upper(func.coalesce(Transaction.currency, "USD")) == resolved_currency,
+            currency_key == resolved_currency,
         )
     )
     return MonthlySummary(
@@ -126,7 +131,7 @@ class CsvImportBody(BaseModel):
     category_column: str = Field(default="category")
     description_column: str = Field(default="description")
     currency_column: str = Field(default="currency")
-    default_currency: str = Field(default="USD", max_length=8)
+    default_currency: Currency = "USD"
     max_rows: int = Field(default=2000, ge=1, le=20000)
 
 
@@ -149,12 +154,12 @@ class CsvImportPreview(BaseModel):
 
 _CSV_ALIASES = {
     "amount": ("amount", "transaction amount", "value", "sum"),
-    "date": ("occurred_on", "date", "transaction date", "txn date", "posting date", "date of transaction"),
+    "date": ("occurred on", "date", "transaction date", "txn date", "posting date", "posted date", "date of transaction"),
     "category": ("category", "type", "expense category"),
     "description": ("description", "narration", "merchant", "particulars", "details", "transaction description"),
     "currency": ("currency", "currency code"),
-    "debit": ("debit", "withdrawal", "debit amount", "money out"),
-    "credit": ("credit", "deposit", "credit amount", "money in"),
+    "debit": ("debit", "withdrawal", "debit amount", "withdrawal amount", "money out"),
+    "credit": ("credit", "deposit", "credit amount", "deposit amount", "money in"),
 }
 
 
@@ -190,16 +195,69 @@ def _parse_csv_date(raw: str) -> date:
     raise ValueError(f"unsupported date '{raw}' (use YYYY-MM-DD, DD/MM/YYYY, or DD-MM-YYYY)")
 
 
+_CURRENCY_MARKERS = {"₹": "INR", "RS.": "INR", "RS": "INR", "$": "USD", "€": "EUR", "£": "GBP"}
+_MARKER = r"Rs\.?|INR|USD|EUR|GBP|[₹$€£]"
+_AMOUNT = re.compile(
+    rf"(?P<sign>[+-]?)\s*(?:(?P<prefix>{_MARKER})\s*(?P<inner_sign>[+-]?))?"
+    r"(?P<number>(?:\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3}|\d+)(?:\.\d+)?|\.\d+)"
+    rf"(?:\s*(?P<suffix>{_MARKER}))?",
+    re.I,
+)
+
+
+def _csv_money(raw: str) -> tuple[Decimal, str | None]:
+    """Validate the entire value before removing grouping separators."""
+    value = raw.strip()
+    parenthesized = value.startswith("(") and value.endswith(")")
+    match = _AMOUNT.fullmatch(value[1:-1].strip() if parenthesized else value)
+    if not match or (match["sign"] and match["inner_sign"]) or (match["prefix"] and match["suffix"]):
+        raise ValueError(f"invalid amount '{raw[:60]}'")
+    amount = Decimal(match["number"].replace(",", ""))
+    if parenthesized or (match["sign"] or match["inner_sign"]) == "-":
+        amount = amount.copy_negate()
+    marker = (match["prefix"] or match["suffix"] or "").upper()
+    return amount, _CURRENCY_MARKERS.get(marker, marker) or None
+
+
 def _parse_csv_amount(raw: str) -> Decimal:
-    value = raw.strip().replace(",", "").replace("₹", "").replace("$", "").replace("€", "")
-    value = value.replace("Rs.", "").replace("Rs", "").replace("INR", "").strip()
-    negative = value.startswith("(") and value.endswith(")")
-    value = value.strip("() ")
-    try:
-        amount = Decimal(value)
-    except InvalidOperation as exc:
-        raise ValueError(f"invalid amount '{raw}'") from exc
-    return -abs(amount) if negative else amount
+    return _csv_money(raw)[0]
+
+
+def _csv_transaction(
+    row: dict[str, str | None], columns: dict[str, str | None], default_currency: str,
+) -> TransactionCreate:
+    def cell(key: str) -> str:
+        column = columns[key]
+        return (row.get(column) or "").strip() if column else ""
+
+    if None in row:
+        raise ValueError("extra columns; quote values containing the CSV delimiter")
+    if not cell("date"):
+        raise ValueError("missing date")
+    if cell("amount"):
+        amount, marker = _csv_money(cell("amount"))
+    else:
+        debit, debit_marker = _csv_money(cell("debit") or "0")
+        credit, credit_marker = _csv_money(cell("credit") or "0")
+        if debit and credit:
+            raise ValueError("both debit and credit are non-zero")
+        if not debit and not credit:
+            raise ValueError("missing amount or both debit and credit are zero")
+        if debit_marker and credit_marker and debit_marker != credit_marker:
+            raise ValueError("debit and credit currency markers disagree")
+        amount = debit.copy_abs().copy_negate() if debit else credit.copy_abs()
+        marker = debit_marker or credit_marker
+
+    currency = cell("currency").upper() or marker or default_currency
+    if marker and marker != currency:
+        raise ValueError("amount currency differs from currency column")
+    return TransactionCreate(
+        amount=amount,
+        occurred_on=_parse_csv_date(cell("date")),
+        currency=currency,
+        category=cell("category") or None,
+        description=cell("description") or None,
+    )
 
 
 def _csv_import_fingerprint(body: CsvImportBody) -> str:
@@ -241,6 +299,9 @@ def import_transactions_csv(
     current: User = Depends(get_current_user),
 ) -> CsvImportOut:
     fingerprint = _csv_import_fingerprint(body)
+    # Serialize overlapping imports for this user on PostgreSQL. Otherwise two
+    # requests can both pass the fingerprint and existing-row checks.
+    db.scalar(select(User.id).where(User.id == current.id).with_for_update())
     prior_import = db.scalar(
         select(MemoryChunk.id).where(
             MemoryChunk.user_id == current.id,
@@ -261,26 +322,34 @@ def import_transactions_csv(
             imported_preview=[],
         )
 
-    csv_text = body.csv_text.lstrip("\ufeff")
-    stream = io.StringIO(csv_text)
-    sample = csv_text[:4096]
+    csv_text = body.csv_text.lstrip("\ufeff\r\n")
+    stream = io.StringIO(csv_text, newline="")
+    # Use the header so unquoted grouping commas in a bad row cannot change
+    # delimiter detection for the whole file.
     try:
-        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
+        delimiter = csv.Sniffer().sniff(stream.readline(), delimiters=",;\t|").delimiter
     except csv.Error:
-        dialect = csv.excel
-    reader = csv.DictReader(stream, dialect=dialect)
-    if not reader.fieldnames:
+        delimiter = ","
+    stream.seek(0)
+    reader = csv.DictReader(stream, delimiter=delimiter, strict=True, skipinitialspace=True)
+    try:
+        headers = [h for h in (reader.fieldnames or []) if h.strip()]
+    except csv.Error as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid CSV header: {exc}") from exc
+    if not headers:
         return CsvImportOut(imported_count=0, skipped_count=0, sample_errors=["CSV header not found"])
-
-    headers = [h for h in reader.fieldnames if h]
-    amount_col = _find_column(headers, body.amount_column, "amount")
-    date_col = _find_column(headers, body.date_column, "date")
-    category_col = _find_column(headers, body.category_column, "category")
-    description_col = _find_column(headers, body.description_column, "description")
-    currency_col = _find_column(headers, body.currency_column, "currency")
-    debit_col = _find_column(headers, "debit", "debit")
-    credit_col = _find_column(headers, "credit", "credit")
-    if not date_col or (not amount_col and not debit_col and not credit_col):
+    if len({_normalise_header(h) for h in headers}) != len(headers):
+        raise HTTPException(status_code=422, detail="CSV column names must be unique.")
+    columns = {
+        "amount": _find_column(headers, body.amount_column, "amount"),
+        "date": _find_column(headers, body.date_column, "date"),
+        "category": _find_column(headers, body.category_column, "category"),
+        "description": _find_column(headers, body.description_column, "description"),
+        "currency": _find_column(headers, body.currency_column, "currency"),
+        "debit": _find_column(headers, "debit", "debit"),
+        "credit": _find_column(headers, "credit", "credit"),
+    }
+    if not columns["date"] or not any(columns[key] for key in ("amount", "debit", "credit")):
         needed = "date and amount (or debit/credit)"
         return CsvImportOut(
             imported_count=0,
@@ -290,40 +359,40 @@ def import_transactions_csv(
 
     # Parse first, then compare exact transaction signatures against existing rows.
     # This protects pre-fingerprint accounts when the same CSV is uploaded again.
-    candidates: list[tuple[int, Decimal, date, str, str | None, str | None]] = []
+    candidates: list[tuple[int, TransactionCreate]] = []
     skipped = 0
     errors: list[str] = []
-    for idx, row in enumerate(reader, start=2):
-        if idx - 1 > body.max_rows:
-            break
-        try:
-            raw_date = (row.get(date_col) or "").strip()
-            raw_amount = (row.get(amount_col) or "").strip() if amount_col else ""
-            if not raw_amount or not raw_date:
-                debit = (row.get(debit_col) or "").strip() if debit_col else ""
-                credit = (row.get(credit_col) or "").strip() if credit_col else ""
-                if debit:
-                    raw_amount = str(-abs(_parse_csv_amount(debit)))
-                elif credit:
-                    raw_amount = str(abs(_parse_csv_amount(credit)))
-                else:
-                    raise ValueError("missing amount")
-            amount = _parse_csv_amount(raw_amount)
-            occurred = _parse_csv_date(raw_date)
-            currency = (row.get(currency_col) or body.default_currency).strip() if currency_col else body.default_currency
-            currency = (currency or body.default_currency).strip()[:8].upper()
-            category = ((row.get(category_col) or "").strip() or None) if category_col else None
-            description = ((row.get(description_col) or "").strip() or None) if description_col else None
-            candidates.append((idx, amount, occurred, currency, category, description))
-        except Exception as exc:
-            skipped += 1
-            if len(errors) < 12:
-                errors.append(f"line {idx}: {exc}")
+    over_limit = 0
+    try:
+        for count, row in enumerate(reader, start=1):
+            if count > 20000:
+                raise HTTPException(status_code=422, detail="CSV exceeds 20,000 rows. Split it into smaller files.")
+            if count > body.max_rows:
+                over_limit += 1
+                continue
+            try:
+                tx = _csv_transaction(row, columns, body.default_currency)
+            except ValueError as exc:
+                skipped += 1
+                if len(errors) < 10:
+                    if isinstance(exc, ValidationError):
+                        issue = exc.errors()[0]
+                        reason = f"{issue['loc'][0]}: {issue['msg']}"
+                    else:
+                        reason = str(exc)
+                    errors.append(f"line {reader.line_num}: {reason}"[:300])
+                continue
+            candidates.append((reader.line_num, tx))
+    except csv.Error as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid CSV near line {reader.line_num + 1}: {exc}") from exc
+    if over_limit:
+        skipped += over_limit
+        errors.insert(0, f"Skipped {over_limit} rows beyond the import limit of {body.max_rows}.")
 
     existing_counts: dict[tuple[date, str, Decimal, str, str], int] = {}
     if candidates:
-        earliest = min(candidate[2] for candidate in candidates)
-        latest = max(candidate[2] for candidate in candidates)
+        earliest = min(tx.occurred_on for _, tx in candidates)
+        latest = max(tx.occurred_on for _, tx in candidates)
         existing_rows = db.scalars(
             select(Transaction).where(
                 Transaction.user_id == current.id,
@@ -345,39 +414,30 @@ def import_transactions_csv(
     imported = 0
     duplicate_rows_skipped = 0
     preview: list[CsvImportPreview] = []
-    for idx, amount, occurred, currency, category, description in candidates:
-        signature = _transaction_import_signature(occurred, amount, currency, category, description)
+    for idx, tx in candidates:
+        signature = _transaction_import_signature(tx.occurred_on, tx.amount, tx.currency, tx.category, tx.description)
         incoming_counts[signature] = incoming_counts.get(signature, 0) + 1
         if incoming_counts[signature] <= existing_counts.get(signature, 0):
             skipped += 1
             duplicate_rows_skipped += 1
-            if len(errors) < 12:
+            if len(errors) < 10:
                 errors.append(
                     f"line {idx}: exact-match transaction already exists; skipped to avoid duplicate import "
-                    f"({occurred.isoformat()}, {category or 'uncategorized'}, {amount} {currency}, "
-                    f"{description or 'no description'})."
+                    f"({tx.occurred_on.isoformat()}, {tx.category or 'uncategorized'}, {tx.amount} {tx.currency}, "
+                    f"{(tx.description or 'no description')[:80]})."
                 )
             continue
 
-        db.add(
-            Transaction(
-                user_id=current.id,
-                amount=amount,
-                currency=currency,
-                category=category,
-                description=description,
-                occurred_on=occurred,
-            )
-        )
+        db.add(Transaction(user_id=current.id, **tx.model_dump()))
         imported += 1
         if len(preview) < 8:
             preview.append(
                 CsvImportPreview(
-                    amount=amount,
-                    currency=currency,
-                    category=category,
-                    description=description,
-                    occurred_on=occurred,
+                    amount=tx.amount.quantize(Decimal("0.01")),
+                    currency=tx.currency,
+                    category=tx.category,
+                    description=tx.description[:500] if tx.description else None,
+                    occurred_on=tx.occurred_on,
                 )
             )
 
@@ -398,9 +458,10 @@ def import_transactions_csv(
         skipped_count=skipped,
         duplicate_rows_skipped=duplicate_rows_skipped,
         already_imported=False,
-        sample_errors=errors,
+        sample_errors=errors[:10],
         imported_preview=preview,
     )
+
 
 def _safe_csv_cell(value: object) -> str:
     """Prevent spreadsheet software from evaluating user-controlled CSV cells as formulas."""
