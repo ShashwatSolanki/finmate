@@ -1,7 +1,9 @@
-import { apiFetch } from "../lib/api";
+import AuthLayout from "../components/AuthLayout";
+import { apiFetch, errorDetail } from "../lib/api";
 import { FormEvent, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "../lib/auth";
+import { PASSWORD_RULE_TEXT, validatePassword } from "../lib/password";
 
 type RegisterResponse = {
   access_token: string;
@@ -15,13 +17,13 @@ export default function RegisterPage() {
   const { setToken } = useAuth();
   const navigate = useNavigate();
 
-  const [step, setStep] = useState<"register" | "verify">("register");
-  const [email, setEmail] = useState("");
+  const verificationEmail = useLocation().state?.verifyEmail;
+  const [step, setStep] = useState<"register" | "verify">(verificationEmail ? "verify" : "register");
+  const [email, setEmail] = useState<string>(verificationEmail || "");
   const [password, setPassword] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [verificationCode, setVerificationCode] = useState("");
   const [codePreview, setCodePreview] = useState<string | null>(null);
-  const [tempTokens, setTempTokens] = useState<{ access_token: string; refresh_token?: string } | null>(null);
 
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
@@ -31,6 +33,13 @@ export default function RegisterPage() {
     e.preventDefault();
     setError(null);
     setInfo(null);
+
+    const passwordProblem = validatePassword(password);
+    if (passwordProblem) {
+      setError(passwordProblem);
+      return;
+    }
+
     setLoading(true);
     try {
       const res = await apiFetch("/api/auth/register", {
@@ -44,21 +53,22 @@ export default function RegisterPage() {
       });
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.detail || "Registration failed");
+        throw new Error(errorDetail(errData, "Registration failed"));
       }
       const data = (await res.json()) as RegisterResponse;
-      setTempTokens({ access_token: data.access_token, refresh_token: data.refresh_token });
 
-      if (data.requires_verification || !data.is_verified) {
-        if (data.verification_code_preview) {
-          setCodePreview(data.verification_code_preview);
-        }
-        setStep("verify");
-        setInfo(`We have sent a verification code to ${email.trim().toLowerCase()}`);
-      } else {
+      if (data.is_verified && data.access_token) {
         setToken(data.access_token, data.refresh_token);
         navigate("/chat");
+        return;
       }
+
+      setPassword("");
+      if (data.verification_code_preview) {
+        setCodePreview(data.verification_code_preview);
+      }
+      setStep("verify");
+      setInfo(`We have sent a verification code to ${email.trim().toLowerCase()}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Registration failed");
     } finally {
@@ -82,9 +92,12 @@ export default function RegisterPage() {
       });
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.detail || "Verification failed");
+        throw new Error(errorDetail(errData, "Verification failed"));
       }
       const data = (await res.json()) as RegisterResponse;
+      if (!data.access_token) {
+        throw new Error("Verification completed, but no session token was returned. Please sign in.");
+      }
       setToken(data.access_token, data.refresh_token);
       navigate("/chat");
     } catch (err) {
@@ -106,11 +119,11 @@ export default function RegisterPage() {
       });
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.detail || "Failed to resend code");
+        throw new Error(errorDetail(errData, "Failed to resend code"));
       }
       const data = (await res.json()) as { verification_code_preview?: string | null };
       setCodePreview(data.verification_code_preview ?? null);
-      setInfo("If this is local mock-email mode, use the demo code shown below; otherwise check your inbox.");
+      setInfo(data.verification_code_preview ? "Use the new demo code below." : "Check your inbox for a new code.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to resend code");
     } finally {
@@ -118,18 +131,9 @@ export default function RegisterPage() {
     }
   }
 
-  function handleSkip() {
-    if (tempTokens) {
-      setToken(tempTokens.access_token, tempTokens.refresh_token);
-      navigate("/chat");
-    }
-  }
-
   return (
-    <div className="auth-page">
-      <div className="auth-card">
+    <AuthLayout>
         <div className="auth-brand">
-          <span className="brand-mark">FM</span>
           {step === "register" ? (
             <>
               <h1>Create account</h1>
@@ -138,13 +142,13 @@ export default function RegisterPage() {
           ) : (
             <>
               <h1>Verify your email</h1>
-              <p className="muted">Enter the 6-digit code sent to your inbox</p>
+              <p className="muted">Enter the code for {email}.</p>
             </>
           )}
         </div>
 
-        {error && <p className="error-text">{error}</p>}
-        {info && <p className="status-text">{info}</p>}
+        {error && <p className="error-text" role="alert">{error}</p>}
+        {info && <p className="status-text" role="status">{info}</p>}
 
         {step === "register" ? (
           <form onSubmit={onRegisterSubmit} className="auth-form">
@@ -158,17 +162,20 @@ export default function RegisterPage() {
               placeholder="you@example.com"
               required
             />
-            <label htmlFor="password">Password (min 8 chars)</label>
+            <label htmlFor="password">Password</label>
             <input
               id="password"
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               autoComplete="new-password"
-              placeholder="Min 8 chars with uppercase, digit, symbol"
+              placeholder="At least 8 characters"
               required
               minLength={8}
+              maxLength={128}
+              aria-describedby="password-rule"
             />
+            <small id="password-rule" className="muted">{PASSWORD_RULE_TEXT}</small>
             <label htmlFor="displayName">Display name (optional)</label>
             <input
               id="displayName"
@@ -209,6 +216,9 @@ export default function RegisterPage() {
               onChange={(e) => setVerificationCode(e.target.value)}
               placeholder="6-digit code"
               autoComplete="one-time-code"
+              inputMode="numeric"
+              pattern="[0-9]{4,16}"
+              maxLength={16}
               required
               autoFocus
             />
@@ -223,17 +233,8 @@ export default function RegisterPage() {
                 className="btn-secondary"
                 onClick={onResendCode}
                 disabled={loading}
-                style={{ flex: 1 }}
               >
                 Resend code
-              </button>
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={handleSkip}
-                style={{ flex: 1 }}
-              >
-                Skip for now
               </button>
             </div>
 
@@ -243,6 +244,8 @@ export default function RegisterPage() {
                 className="btn-ghost"
                 onClick={() => {
                   setStep("register");
+                  setCodePreview(null);
+                  setVerificationCode("");
                   setError(null);
                   setInfo(null);
                 }}
@@ -253,7 +256,6 @@ export default function RegisterPage() {
             </p>
           </form>
         )}
-      </div>
-    </div>
+    </AuthLayout>
   );
 }
