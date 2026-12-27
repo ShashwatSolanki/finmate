@@ -42,15 +42,18 @@ The backend response contains machine-readable agent tags and a JSON metadata ta
 
 ## 5. Settings
 
-The Settings page provides:
+Use the sidebar in chat to open a tool. On small screens, open the menu at the top left. The chat header also links directly to Invoice Studio. Settings keeps the editor mounted while moving between sections. Leaving Settings discards unsaved edits.
 
-- onboarding profile
-- transaction CSV import
-- portfolio holdings
-- live-price refresh
-- Invoice Studio
-- invoice import
-- sample PDF generation
+| Address | What you can do |
+| --- | --- |
+| `/settings#profile` | Save income, location, goals, risk tolerance and currency. |
+| `/settings#transactions` | Choose a bank CSV or paste rows. Review the text before importing. |
+| `/settings#portfolio` | Add purchases, refresh prices and remove holdings. Additional purchases update weighted average cost. Aggregate valuation and profit require a common currency and a price for every holding. |
+| `/settings#invoices` | Create, import and edit invoices. Export a PDF or CSV and download a sample PDF. |
+
+The welcome screen offers editable prompts. Selecting a prompt fills in the composer and selects the specialist. Press Send to submit it. New chats and switching conversations reset routing to Auto. A delayed answer stays in the conversation that requested it.
+
+The [welcome illustration](../frontend/src/valley.webp) and DM Sans font ship with the app. See the [illustration notes](illustration.md) for the original prompt.
 
 ## 6. Authentication state
 
@@ -72,7 +75,7 @@ The CSV attachment exposes an explicit Preview/Hide button for the first eight n
 
 Conversation titles can be customized from the pencil icon on a chat in the sidebar. The title is persisted through `PATCH /api/conversations/{session_id}`.
 
-Invoice export actions accept an optional filename base. PDF and CSV downloads use that name after stripping any existing PDF/CSV extension and replacing filesystem-reserved characters. The default invoice-based filename is used when the field is blank. Invoice Studio has the same custom PDF filename option. This only changes the downloaded filename, not the invoice number or the contents printed inside the PDF.
+Chat and Invoice Studio share the same CSV layout and optional download filename. The default filename uses the invoice number. Changing the filename leaves the printed invoice number unchanged.
 
 The chat composer occupies its own flex-layout row at the bottom of the chat panel. The message thread scrolls independently in the remaining space, so the composer and transient feedback do not overlay the final message.
 
@@ -102,6 +105,12 @@ UI
 
 ## 9. Invoice integration
 
+Use the paperclip in chat to upload a PDF, image or CSV. FinMate identifies invoice CSVs by their column names and sends bank CSVs to the transaction importer. Uploading an invoice creates a preview without starting a model reply or adding a transaction. Open the details for individual items, subtotal and taxes. Choose **Edit in Studio** to work on that specific invoice.
+
+To create a new invoice, try “Create an invoice for Arjun for 2 keyboards at INR 1000 each with 18% GST”. Check the draft and choose **Download PDF**, **Download CSV** or **Edit in Studio**.
+
+In the editor, quantity and rate calculate the line amount. Clear the rate to enter a manual amount. GST is an amount, separate from the items. Imported CGST and SGST appear as a breakdown of tax. Editing the aggregate replaces those components. Compare any changed total with the original before exporting. Dates such as `28/11/25` are converted for the date picker, with day first for ambiguous numeric dates.
+
 For invoice workflows:
 
 ```text
@@ -119,6 +128,8 @@ PDF or CSV export
 An invoice imported from the chat composer is saved as a user-side message through `POST /api/conversations/{session_id}/invoice-imports`. The chat history displays the filename, extraction confidence, vendor/total when available, expandable line items, and any OCR/reconciliation warnings. The saved structured result and warning text survive conversation reloads; the original PDF/image bytes are not retained in chat history. The composer is disabled while parsing and saving, and a successful import is represented by the attachment bubble rather than a floating success line.
 
 ## 10. Session renewal
+
+An unverified user can resume verification from sign-in. Signing out clears local credentials and the pending invoice immediately. Session changes invalidate outstanding refresh results.
 
 Authenticated requests use the shared `apiFetch` wrapper. If a protected request returns HTTP 401, the wrapper coordinates one refresh-token request, stores the rotated token pair, and retries the original request once. Concurrent requests in the same browser tab share the same refresh operation. Where the browser supports the Web Locks API, tabs also serialize refresh attempts and a waiting tab reuses the already-rotated access token. Invalid refresh tokens clear the local session; transient network failures do not immediately sign the user out.
 
