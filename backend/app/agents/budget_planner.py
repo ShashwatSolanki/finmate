@@ -24,7 +24,7 @@ from app.config import settings
 from app.db.models import ChatMessage, ChatSession, MemoryChunk, Transaction
 from app.invoice.attachments import latest_invoice_metadata, looks_like_food, receipt_date
 from app.invoice.schemas import StructuredInvoice, validate_invoice_totals
-from app.ml.finmate import finalize_llm_reply, generate, llm_available
+from app.ml.finmate import generate, llm_available
 from app.services.spending_insights import category_delta_vs_prior_month
 
 logger = logging.getLogger(__name__)
@@ -1359,13 +1359,16 @@ def run(
                 r"\bsubscription\b", prose, re.I
             ) and not re.search(r"\b(?:compare|break[- ]even|only if|check|fee|costs? less)\b", prose, re.I):
                 raise ValueError("Subscription savings require a cost comparison")
+            if re.search(r"\bwithout (?:giving up|stopping|quitting|cutting out) (?:takeout|takeaway|delivery)\b", request, re.I):
+                if not re.search(r"\b(?:pickup|pick up|fees?|discounts?|minimum order|takeout night|one order|weekly cap|keep ordering)\b", prose, re.I):
+                    raise ValueError("Missing a practical way to keep ordering")
             check_amounts(prose, enriched_message)
             # Tool plans are owned by the specialist. Keep the useful prose even
             # if the adapter appends investment instructions to a budget answer.
-            reply = finalize_llm_reply("[AGENT: BUDGET]\n\n" + prose + "\n\n" + json.dumps({
+            reply = "[AGENT: BUDGET]\n\n" + prose + "\n\n" + json.dumps({
                 "intent": "budget_plan", "steps": ["Review supplied facts", "Explain budget options"],
                 "tools_needed": ["list_transactions"] if lines else [], "notes": "",
-            }))
+            })
             source = "llm_with_db_context"
         except Exception as exc:
             fallback_reason = type(exc).__name__

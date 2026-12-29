@@ -164,3 +164,19 @@ def test_guard_rejects_unsupported_coaching_amount(workspace,monkeypatch):
         result = budget_planner.run(owner.id,"How can I save more?",db)
         assert result.metadata["fallback_reason"]=="ValueError"
         assert "78,991" not in result.reply
+
+
+@pytest.mark.parametrize("question,generated,expected", [
+    ("My income varies. How do I budget?", "Assume lowest possible expenses first.", "low-income month"),
+    ("How can I reduce food delivery costs without giving up takeout?",
+     "Start by streamlining order quantity.", "pickup"),
+])
+def test_coaching_keeps_user_constraints(workspace, monkeypatch, question, generated, expected):
+    _, owner, _, factory = workspace
+    monkeypatch.setattr(settings, "finmate_use_llm", True)
+    monkeypatch.setattr(budget_planner, "llm_available", lambda: True)
+    monkeypatch.setattr(budget_planner, "generate", lambda *a, **k: generated)
+    with factory() as db:
+        result = budget_planner.run(owner.id, question, db)
+        assert expected in result.reply
+        assert result.metadata["source"] == "db_aggregate_fallback"
