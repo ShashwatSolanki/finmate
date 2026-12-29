@@ -30,12 +30,14 @@ try {
       return json({id});
     }
     if (path.startsWith("/api/chat/jobs/")) {
+      if (path.endsWith("/events")) return route.fulfill({status:200,contentType:"application/x-ndjson",
+        body:JSON.stringify({stage:"Checking records",draft:"Reviewing your spending…"})+"\n"});
       const job = jobs.get(path.split("/").pop());
       if (req.method()==="DELETE") job.cancelled=true;
       return json(job);
     }
     if (path==="/api/transactions") return json([{id:"tx",occurred_on:"2026-01-01",amount:"-123.00",currency:"INR",category:"Food",description:"Cafe"}]);
-    if (["/api/conversations","/api/budgets","/api/finance/plans"].includes(path)) return json([]);
+    if (["/api/conversations","/api/budgets","/api/finance/plans","/api/portfolio/summary"].includes(path)) return json([]);
     errors.push(path);
     return route.fulfill({status:404});
   });
@@ -47,6 +49,7 @@ try {
     await page.getByText("Checking records").waitFor();
   };
   await send(prompt);
+  await page.getByText("Reviewing your spending…").waitFor();
   await page.getByRole("button",{name:"New chat",exact:true}).click();
   await page.locator(".conversation-btn").filter({hasText:prompt}).click();
   await page.getByText("Checking records").waitFor();
@@ -54,8 +57,15 @@ try {
   await page.getByText("Checking records").waitFor();
   assert.equal(jobs.size,1);
   const job = [...jobs.values()][0];
-  job.result = {session_id:session,message_id:randomUUID(),agent:"budget_planner",reply:answer,metadata:{}};
+  job.result = {session_id:session,message_id:randomUUID(),agent:"budget_planner",reply:answer,metadata:{
+    chart:JSON.stringify([["INR","Food","75"],["INR","Travel","25"],["USD","Food","30"]]),
+    period_start:"2026-01-01",period_end:"2026-01-07"}};
   await page.getByText(answer,{exact:true}).waitFor();
+  await page.getByRole("button",{name:"Show shares"}).click();
+  await page.getByText("75.0%",{exact:true}).waitFor();
+  await page.getByLabel("Chart currency").selectOption("USD");
+  await page.getByText("USD 30.00",{exact:true}).waitFor();
+  assert.match(await page.getByText(/View expenses for this period/).getAttribute("href"),/currency=USD&start=2026-01-01&end=2026-01-07/);
   await send("And last week?");
   await page.getByRole("button",{name:"Stop",exact:true}).click();
   await page.getByText(/Reply stopped/).waitFor();
@@ -66,8 +76,12 @@ try {
   await page.getByText("Cafe",{exact:true}).waitFor();
   assert.equal(await page.evaluate(()=>document.documentElement.dataset.theme),"dark");
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth > innerWidth),false);
+  await page.getByRole("link",{name:"Portfolio",exact:true}).click();
+  await page.getByRole("heading",{name:"Portfolio",exact:true}).waitFor();
+  await page.getByLabel("Ticker",{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth > innerWidth),false);
   assert.deepEqual(errors,[]);
-  console.log("Chat switching, reload, cancellation, theme and mobile ledger passed.");
+  console.log("Chat recovery, streaming, charts, cancellation, theme, mobile ledger and portfolio passed.");
 } finally {
   await browser?.close();
   await vite.close();

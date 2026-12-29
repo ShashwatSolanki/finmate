@@ -1,6 +1,7 @@
 import io
+import json
 import uuid
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 from fastapi import HTTPException
@@ -8,6 +9,7 @@ from reportlab.pdfgen.canvas import Canvas
 from sqlalchemy import select
 
 from app.agents import account_tools, budget_planner
+from app.agents.budget_math import goal_gap
 from app.agents.followups import resolve_spending_question
 from app.agents.periods import InvalidPeriod, _expense_window
 from app.api.routes import finance, jobs, transactions
@@ -20,6 +22,9 @@ from app.generation import Job, current_job
 @pytest.mark.parametrize("question,start,end", [
     ("yesterday","2024-02-29","2024-02-29"),
     ("last week","2024-02-19","2024-02-25"),
+    ("prior week","2024-02-19","2024-02-25"),
+    ("last 3 months","2023-12-01","2024-02-29"),
+    ("Spending 11/02/2024","2024-02-11","2024-02-11"),
     ("this week","2024-02-26","2024-03-01"),
     ("past 7 days","2024-02-24","2024-03-01"),
     ("from 28/02/2024 to 1 March 2024","2024-02-28","2024-03-01"),
@@ -49,6 +54,119 @@ def workspace(api_client, monkeypatch):
     monkeypatch.setattr(settings, "finmate_use_llm", False)
     monkeypatch.setattr(jobs, "SessionLocal", database)
     return client, owner, other, database
+
+
+def test_chat_uses_requested_window_and_follows_category(workspace):
+    _, owner, _, factory = workspace
+    today = date.today()
+    with factory.begin() as db:
+        for days, amount in [(1, 200), (16, 800)]:
+            db.add(Transaction(user_id=owner.id, occurred_on=today-timedelta(days=days),
+                               amount=-amount, category="Food", currency="INR"))
+    session = None
+    for question, amount, start in [
+        ("Spending yesterday", 200, 1),
+        ("Spending in the last 7 days", 200, 6),
+        ("What about food?", 200, 6),
+        ("And the last 30 days?", 1000, 29),
+        ("What did I spend on food yesterday?", 200, 1),
+        ("Pichhle 7 din mein khane pe kitna kharcha hua?", 200, 6),
+    ]:
+        job = Job(owner.id, ChatRequest(message=question,session_id=session))
+        jobs._run(job)
+        assert job.stage == "Done"
+        session = job.result.session_id
+        meta = job.result.metadata
+        assert meta["period_start"] == (today-timedelta(days=start)).isoformat()
+        assert f"{amount:,.2f}" in job.result.reply
+        assert float(json.loads(meta["chart"])[0][2]) == amount
+        if "food" in question.lower() or "khane" in question:
+            assert meta["category"] == "food"
+
+
+def test_job_stream_is_owned_and_includes_timings(workspace,monkeypatch):
+    client,owner,other,_ = workspace
+    client.app.include_router(jobs.router,prefix="/chat")
+    job = Job(owner.id,ChatRequest(message="Spending yesterday"))
+    monkeypatch.setitem(jobs.jobs,job.id,job)
+    jobs._run(job)
+    with pytest.raises(HTTPException):
+        jobs.events(job.id,other)
+    response = client.get(f"/chat/jobs/{job.id}/events")
+    assert response.headers["cache-control"] == "no-store"
+    frame = response.json()
+    assert frame["stage"] == "Done"
+    meta = frame["result"]["metadata"]
+    assert int(meta["latency_ms"]) >= 0 and int(meta["queue_ms"]) >= 0 and meta["prompt_version"]
+
+
+def test_verified_coaching_and_tool_selection(workspace, monkeypatch):
+    client,owner,other,factory = workspace
+    client.post("/finance/plans",json=dict(kind="goal",name="Trip",currency="INR",amount="10000",monthly="750"))
+    client.post("/transactions",json=dict(amount="-200",currency="INR",category="Food",occurred_on=date.today().isoformat()))
+    def generate(prompt, **options):
+        if options.get("selector"):
+            return '["limits","goals"]'
+        assert "Trip" in prompt and "4,050.00" in prompt
+        return "Check the next bill before making the transfer to your savings goal.\n[Notes]\nTools needed: list_transactions"
+    monkeypatch.setattr(settings,"finmate_use_llm",True)
+    monkeypatch.setattr(budget_planner,"llm_available",lambda:True)
+    monkeypatch.setattr(budget_planner,"generate",generate)
+    with factory() as db:
+        result = budget_planner.run(owner.id,"How can I save more?",db,"Monthly income: INR 5000")
+        assert "4,050.00" in result.reply and result.metadata["source"] == "llm_with_db_context"
+        assert "[Notes]" not in result.reply and "Tools needed:" not in result.reply
+        assert result.metadata["selection"] == "model" and "limits" in result.metadata["tools"]
+        facts,meta = account_tools.planned_context(db,other.id,"my goal","",selector=lambda *a,**k:'["delete"]')
+        assert not facts and meta["tool_fallback"] and "delete" not in meta["tools"]
+
+
+def test_amounts_require_evidence_in_correct_currency():
+    account_tools.check_amounts("Rs. 1,50,000 and 25 dollars","1.5 lakh INR, USD 25")
+    for output in ("USD 200","₹2026","₹200k","Guaranteed returns"):
+        with pytest.raises(ValueError):
+            account_tools.check_amounts(output,"2026-01-01, INR 200")
+    question = "My emergency fund target is INR 40,000. I saved INR 15,000. What is left to save?"
+    assert "INR 25,000.00" in goal_gap(question)
+    assert "different currencies" in goal_gap(question.replace("INR 15","USD 15"))
+
+
+def test_payment_dates_keep_original_anchor():
+    due = account_tools._due
+    assert due(date(2024,1,31),date(2024,2,1),"quarterly") == date(2024,4,30)
+    assert due(date(2024,2,29),date(2025,1,1),"yearly") == date(2025,2,28)
+    assert due(date(2024,3,1),date(2024,3,10),"weekly") == date(2024,3,15)
+
+
+def test_recorded_savings_followup_and_missing_data(workspace):
+    _,owner,_,factory = workspace
+    with factory.begin() as db:
+        for amount,code in [(900,"INR"),(-200,"INR"),(-100,"USD")]:
+            db.add(Transaction(user_id=owner.id, occurred_on=date.today(),amount=amount,currency=code))
+    job = Job(owner.id, ChatRequest(message="How much have I saved this month?"))
+    jobs._run(job)
+    assert "INR 700.00" in job.result.reply and "USD — no recorded credits" in job.result.reply
+    followup = Job(owner.id, ChatRequest(message="What about last month?", session_id=job.result.session_id))
+    jobs._run(followup)
+    assert "can't estimate savings" in followup.result.reply
+    loan = Job(owner.id, ChatRequest(message="My rent is INR 18,000. Can I afford a car loan?"))
+    jobs._run(loan)
+    assert "take-home" in loan.result.reply
+
+
+def test_selector_can_only_emit_authorized_tools():
+    class Tokenizer:
+        eos_token_id = 0
+        def encode(self, text, **kwargs):
+            return list(text.encode())
+    from array import array
+    allowed = account_tools.finmate._tool_tokens(Tokenizer(), 2, True)
+    sequence = array("B", b"xx")
+    for char in b'["goals","worth"]':
+        assert char in allowed(0,sequence)
+        assert ord("x") not in allowed(0,sequence)
+        sequence.append(char)
+    assert allowed(0,sequence) == [0]
 
 
 def test_jobs_followups_and_feedback(workspace):
