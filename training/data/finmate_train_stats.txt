@@ -1,4 +1,7 @@
 finmate_train.jsonl
-lines: 11103
-sources: ['_part_tracker.jsonl', '_part_indian.jsonl', '_part_invoice.jsonl', '_part_survey.jsonl', '_part_macro.jsonl']
-+ example_sft.jsonl (3 lines)
+lines: 28100
+budget: 23000
+investment: 3100
+invoice: 2000
+unique user prompts: 28099
+Use training/retrain/prepare.py for cleaned and extended training splits.

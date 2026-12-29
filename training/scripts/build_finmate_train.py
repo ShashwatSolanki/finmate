@@ -45,6 +45,9 @@ def run_one(csv_rel: str, fmt: str, out_rel: str, limit: int) -> None:
 
 
 def main() -> None:
+    if (ROOT / "data" / "finmate_train.jsonl").exists():
+        sys.exit("This legacy CSV builder would replace the full corpus with a smaller one. "
+                 "Run python retrain/prepare.py from training/ to prepare the current corpus.")
     for csv_rel, fmt, out_rel, lim in PARTS:
         run_one(csv_rel, fmt, out_rel, lim)
 
