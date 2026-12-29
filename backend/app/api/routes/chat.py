@@ -1,6 +1,7 @@
 import json
 import re
 import uuid
+import time
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends
@@ -10,11 +11,13 @@ from sqlalchemy.orm import Session
 
 from app.agents.agentic_orchestrator import build_plan
 from app.agents.orchestrator import run_turn
+from app.agents.followups import resolve_spending_question
 from app.agents.types import AgentName
 from app.api.deps import get_current_user
 from app.api.routes.conversations import _session_for_user, _title_from_message
 from app.db.models import ChatMessage, ChatSession, MemoryChunk, User
 from app.db.session import get_db
+from app.generation import checkpoint, commit_reply
 from app.config import settings
 from app.rag.memory_store import search_memory
 
@@ -36,6 +39,7 @@ class ChatRequest(BaseModel):
 
 
 class ChatResponse(BaseModel):
+    message_id: uuid.UUID | None = None
     agent: str
     reply: str
     planned_steps: list[str]
@@ -326,10 +330,14 @@ def chat_message(
     db: Session = Depends(get_db),
     current: User = Depends(get_current_user),
 ) -> ChatResponse:
+    started = time.perf_counter()
     session = _session_for_user(db, current.id, body.session_id) if body.session_id else None
     # The request-scoped DB session carries the validated conversation identity
     # through multi-agent calls, including invoice/CSV attachment lookups.
     db.info["chat_session_id"] = body.session_id
+    question = body.message
+    if body.agent in (None, AgentName.BUDGET_PLANNER):
+        question = resolve_spending_question(db, current.id, body.session_id, question)
     ctx_docs = (
         search_memory(db, current.id, body.message, k=5, min_similarity=0.22, chat_context=True)
         if settings.finmate_use_rag
@@ -351,13 +359,15 @@ def chat_message(
     if chosen_agent is None:
         chosen_agent = _followup_agent_override(db, current.id, body.message, body.session_id)
 
+    checkpoint("Preparing answer")
     result = run_turn(
         current.id,
-        body.message,
+        question,
         db,
         agent=chosen_agent,
         rag_context=merged_context or None,
     )
+    checkpoint("Verifying answer")
     result.reply = _enforce_reply_contract(result.reply, result.agent)
 
     meta = {str(key): str(value) for key, value in result.metadata.items()}
@@ -370,6 +380,13 @@ def chat_message(
             if value is not None and str(value).strip():
                 meta[key] = str(value)
 
+    if question != body.message:
+        meta["resolved_question"] = question
+    meta["latency_ms"] = str(round((time.perf_counter() - started) * 1000))
+    if "llm" in meta.get("source", "") or meta.get("selection") == "model":
+        from app.ml.finmate import model_version
+        meta["model_version"] = model_version()
+    meta["prompt_version"] = "finance-2"
     meta["rag_chunks_used"] = str(len(ctx_docs))
     meta["recent_turns_injected"] = str(min(3, len(re.findall(r"(?m)^User: ", recent_context or ""))))
     meta["onboarding_injected"] = "true" if onboarding_context else "false"
@@ -410,8 +427,10 @@ def chat_message(
             created_at=turn_time,
         )
     )
+    message_id = uuid.uuid4()
     db.add(
         ChatMessage(
+            id=message_id,
             session_id=session.id,
             role="assistant",
             content=display_reply,
@@ -423,9 +442,10 @@ def chat_message(
     if session.title == "New chat" or not session.title.strip():
         session.title = _title_from_message(body.message)
     session.updated_at = datetime.now(timezone.utc)
-    db.commit()
+    commit_reply(db)
 
     return ChatResponse(
+        message_id=message_id,
         agent=result.agent.value,
         reply=result.reply,
         planned_steps=result.planned_steps,

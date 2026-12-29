@@ -1,0 +1,166 @@
+import io
+import uuid
+from datetime import date
+
+import pytest
+from fastapi import HTTPException
+from reportlab.pdfgen.canvas import Canvas
+from sqlalchemy import select
+
+from app.agents import account_tools, budget_planner
+from app.agents.followups import resolve_spending_question
+from app.agents.periods import InvalidPeriod, _expense_window
+from app.api.routes import finance, jobs, transactions
+from app.api.routes.chat import ChatRequest
+from app.config import settings
+from app.db.models import ChatMessage, ChatSession, Transaction, User
+from app.generation import Job, current_job
+
+
+@pytest.mark.parametrize("question,start,end", [
+    ("yesterday","2024-02-29","2024-02-29"),
+    ("last week","2024-02-19","2024-02-25"),
+    ("this week","2024-02-26","2024-03-01"),
+    ("past 7 days","2024-02-24","2024-03-01"),
+    ("from 28/02/2024 to 1 March 2024","2024-02-28","2024-03-01"),
+    ("between 2024-01-10 and 2024-01-16","2024-01-10","2024-01-16"),
+    ("last year","2023-01-01","2023-12-31"),
+])
+def test_periods(question, start, end):
+    actual = _expense_window(question, date(2024,3,1))
+    assert actual[:2] == (date.fromisoformat(start),date.fromisoformat(end))
+
+
+@pytest.mark.parametrize("question", ["last 0 days","on 2026-02-30","from 2025-02-13 to 2025-02-12"])
+def test_invalid_period(question):
+    with pytest.raises(InvalidPeriod):
+        _expense_window(question, date.today())
+
+
+@pytest.fixture
+def workspace(api_client, monkeypatch):
+    client, owner, database = api_client
+    client.app.include_router(finance.router, prefix="/finance")
+    client.app.include_router(transactions.router, prefix="/transactions")
+    other = User(id=uuid.uuid4(), email="other@example.com", password_hash="hashed")
+    with database.begin() as db:
+        db.add(other)
+    monkeypatch.setattr(settings, "finmate_use_rag", False)
+    monkeypatch.setattr(settings, "finmate_use_llm", False)
+    monkeypatch.setattr(jobs, "SessionLocal", database)
+    return client, owner, other, database
+
+
+def test_jobs_followups_and_feedback(workspace):
+    client, owner, other, factory = workspace
+    message = "Is mahine khane pe kitna kharch kiya?"
+    job = Job(owner.id, ChatRequest(message=message))
+    jobs._run(job)
+    assert job.stage == "Done" and job.result.metadata["category"] == "food"
+    session = job.result.session_id
+    with factory() as db:
+        assert "food last week" in resolve_spending_question(db, owner.id, session, "And last week?")
+        assert resolve_spending_question(db, other.id, session, "Last week?") == "Last week?"
+        assert "from " in resolve_spending_question(db, owner.id, session, "And rent?")
+        jobs.feedback(job.result.message_id,"up",db,owner)
+        assert db.get(ChatMessage,job.result.message_id).metadata_["rating"] == "up"
+        with pytest.raises(HTTPException):
+            jobs.feedback(job.result.message_id,"down",db,other)
+        assert finance.search("khane",db,other) == []
+        assert finance.search("khane",db,owner) == [session]
+    assert client.get("/finance/receipts").json() == []
+
+
+def test_stopped_job_never_commits(workspace, monkeypatch):
+    _, owner, other, factory = workspace
+    job = Job(owner.id, ChatRequest(message="How much did I spend yesterday?"))
+    monkeypatch.setitem(jobs.jobs,job.id,job)
+    with pytest.raises(HTTPException):
+        jobs.cancel(job.id,other)
+    with pytest.raises(HTTPException):
+        jobs.status(job.id,other)
+    from app.api.routes import chat
+    def cancel_before_commit(db):
+        from app.generation import commit_reply
+        assert current_job.get() is job
+        jobs.cancel(job.id,owner)
+        commit_reply(db)
+    monkeypatch.setattr(chat,"commit_reply",cancel_before_commit)
+    jobs._run(job)
+    assert jobs.status(job.id,owner)["stage"]=="Stopped"
+    with factory() as db:
+        assert db.scalar(select(ChatMessage)) is None
+        assert db.scalar(select(ChatSession)) is None
+
+
+def test_linked_expense_and_library(workspace):
+    client, owner, other, factory = workspace
+    payload = dict(amount="-12.50", currency="INR", category="Food", occurred_on="2026-06-01")
+    key = client.post("/transactions",json=payload).json()["id"]
+    with factory.begin() as db:
+        session = ChatSession(user_id=owner.id, title="Sample")
+        db.add(session)
+        db.flush()
+        db.add(ChatMessage(session_id=session.id, role="user", content="Receipt",
+                           metadata_={"source":"invoice_import","transaction_id":key}))
+    with factory() as db:
+        assert not finance.receipts(db,other)
+        with pytest.raises(HTTPException):
+            transactions.delete_transaction(uuid.UUID(key),db,other)
+    assert client.put("/transactions/"+key,json={**payload,"amount":"90"}).status_code == 422
+    assert client.put("/transactions/"+key,json={**payload,"category":"Cafe"}).status_code == 200
+    assert client.get("/finance/receipts").json()[0]["metadata"]["expense_category"] == "Cafe"
+    assert client.delete("/transactions/"+key).status_code == 204
+    assert "transaction_id" not in client.get("/finance/receipts").json()[0]["metadata"]
+
+
+def test_tools_and_plans(workspace,monkeypatch):
+    client, owner, other, factory = workspace
+    body = dict(kind="asset",name="Cash",currency="INR",amount="101")
+    key = client.post("/finance/plans",json=body).json()["id"]
+    assert client.put("/finance/plans/"+key,json={**body,"amount":"105"}).status_code==200
+    client.post("/finance/plans",json={**body,"name":"Debt","kind":"liability","amount":"4"})
+    with factory() as db:
+        assert not finance.plans(db,other)
+        with pytest.raises(HTTPException):
+            finance.delete(uuid.UUID(key),db,other)
+        assert "101.00" in account_tools.account_answer(db,owner.id,"Show my net worth").reply
+        monkeypatch.setattr(settings,"finmate_use_llm",True)
+        monkeypatch.setattr(account_tools.finmate,"llm_available",lambda: True)
+        monkeypatch.setattr(account_tools.finmate,"generate",lambda *a,**k: "worth")
+        result = account_tools.account_answer(db,owner.id,"My financial position?")
+        assert result.metadata["selection"]=="model" and "101.00" in result.reply
+        monkeypatch.setattr(account_tools.finmate,"generate",lambda *a,**k:"delete all")
+        assert "clarification" in account_tools.account_answer(db,owner.id,"My financial position?").metadata["source"]
+    assert client.delete("/finance/plans/"+key).status_code==204
+
+
+def test_pdf_review_before_import(workspace):
+    client, _, _, factory = workspace
+    data = io.BytesIO()
+    page = Canvas(data)
+    for i,line in enumerate(["01/03/2026 Cafe 20.00 Dr","02/03/2026 Pay +123.45",
+                             "03/03/2026 Ambiguous 123.00","04/03/2026 Balance -12.00 +300.00"]):
+        page.drawString(30,720-24*i,line)
+    page.save()
+    preview = client.post("/finance/statement?currency=INR",files={"file":("test.pdf",data.getvalue(),"application/pdf")})
+    assert preview.status_code==200, preview.text
+    result = preview.json()
+    assert result["count"] == result["skipped"] == 2
+    assert "2026-03-01,Cafe,-20.00" in result["csv_text"]
+    with factory() as db:
+        assert db.scalar(select(Transaction)) is None
+    body={"csv_text":result["csv_text"],"default_currency":"INR"}
+    assert client.post("/transactions/import/csv",json=body).json()["imported_count"] == 2
+    assert client.post("/transactions/import/csv",json=body).json()["imported_count"] == 0
+
+
+def test_guard_rejects_unsupported_coaching_amount(workspace,monkeypatch):
+    _,owner,_,factory = workspace
+    monkeypatch.setattr(settings,"finmate_use_llm",True)
+    monkeypatch.setattr(budget_planner,"llm_available",lambda: True)
+    monkeypatch.setattr(budget_planner,"generate",lambda *a,**k:"You have INR 78,991 in savings.")
+    with factory() as db:
+        result = budget_planner.run(owner.id,"How can I save more?",db)
+        assert result.metadata["fallback_reason"]=="ValueError"
+        assert "78,991" not in result.reply
