@@ -187,3 +187,4 @@ class Plan(Base):
     saved: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
     monthly: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
     due_date: Mapped[date | None] = mapped_column(Date)
+    cadence: Mapped[str] = mapped_column(String(12), default="monthly", server_default="monthly")

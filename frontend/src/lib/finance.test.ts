@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { summary, budgetSpend, nextBill, goalDate, type Tx, type Plan } from "./finance";
+import { summary, health, budgetSpend, nextBill, goalDate, type Tx, type Plan } from "./finance";
 
 const row = (amount:string, date="2026-06-10", currency="INR"):Tx =>
   ({id:"id", category:"Food", description:"Lunch", occurred_on:date, currency, amount});
@@ -23,8 +23,19 @@ describe("Financial calculations",()=>{
       [row("-10"),row("15"),row("-2","2026-05-20"),row("-6","2026-06-01","USD"),{...row("-25"),category:"Fast food"}]).toNumber()).toBe(10);
   });
   it("clamps bill dates and rounds goal months up",()=>{
+    expect(nextBill("2024-01-31","2024-02-03","quarterly")).toBe("2024-04-30");
+    expect(nextBill("2024-02-29","2025-01-01","yearly")).toBe("2025-02-28");
+    expect(nextBill("2024-03-01","2024-03-10","weekly")).toBe("2024-03-15");
     expect(nextBill("2024-01-31","2024-02-03")).toBe("2024-02-29");
     expect(nextBill("2024-01-31","2024-03-01")).toBe("2024-03-31");
     expect(goalDate(target,"2026-12-31")).toContain("2027-02-28");
+  });
+  it("compares category totals by currency and scores matching monthly limits",()=>{
+    const rows = [row("100"),row("-75"),row("-50","2026-05-12"),row("-130","2026-05-10","USD")];
+    const data = summary(rows,[],"INR","2026-06");
+    expect(data.increases[0].percent.toNumber()).toBe(50);
+    const budget = {id:"b",category:"food",currency:"INR",period_start:"2026-06-01",period_end:"2026-06-30",limit_amount:"70"};
+    expect(health(data,[budget,{...budget,currency:"USD"}],rows,"INR","2026-06")).toEqual({score:70,within:0,count:1,budgetScore:0});
+    expect(health(data,[],rows,"INR","2026-06")?.score).toBe(100);
   });
 });

@@ -1,16 +1,19 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Link, NavLink } from "react-router-dom";
+import { Link, NavLink, useSearchParams } from "react-router-dom";
 import { ArrowLeft, ArrowUpRight, Pencil, Trash2 } from "lucide-react";
 import Decimal from "decimal.js";
 import { apiFetch, authHeaders, authHeadersMultipart, readApiError, type ChatMessage, type StructuredInvoice } from "../lib/api";
 import { useAuth } from "../lib/auth";
-import { summary, localDay, nextBill, goalDate, budgetSpend, type Tx, type Budget, type Plan } from "../lib/finance";
+import { summary, health, localDay, nextBill, goalDate, budgetSpend, type Tx, type Budget, type Plan } from "../lib/finance";
 
 const pages:Record<string,string> = {dashboard:"Dashboard", transactions:"Transactions", plans:"Budgets & goals", receipts:"Receipts", portfolio:"Portfolio"};
+export function FinanceNav() {
+  return <nav aria-label="Finance"><Link to="/chat"><ArrowLeft/>Chat</Link>{Object.entries(pages).map(([id,name])=><NavLink key={id} to={"/"+id}>{name}</NavLink>)}</nav>;
+}
 type RecordRow = Tx|Plan|Budget;
 type Receipt = ChatMessage & {session_id:string};
 type Kind = Plan["kind"] | "budget" | "entry";
-const names:Record<Kind,string> = {budget:"Category budget",goal:"Savings goal",bill:"Monthly bill",asset:"Asset",liability:"Liability",entry:"Transaction"};
+const names:Record<Kind,string> = {budget:"Category budget",goal:"Savings goal",bill:"Recurring payment",asset:"Asset",liability:"Liability",entry:"Transaction"};
 const amount = (v:Decimal.Value) => new Decimal(v).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g,",");
 const pathFor = (kind:Kind) => kind === "entry" ? "/transactions" : kind === "budget" ? "/budgets" : "/finance/plans";
 const kindFor = (row:RecordRow):Kind => "kind" in row ? row.kind : "limit_amount" in row ? "budget" : "entry";
@@ -38,7 +41,13 @@ function Editor({row, kind, currency, save, cancel, busy}:{
       <label>Saved so far<input name="saved" type="number" min="0" step=".01" required defaultValue={plan?.saved ?? "0"}/></label>
       <label>Monthly contribution<input name="monthly" type="number" min="0" step=".01" required defaultValue={plan?.monthly ?? "0"}/></label>
     </>}
-    {kind==="bill" && <label>First due date<input type="date" name="due_date" required defaultValue={plan?.due_date || today}/></label>}
+    {kind==="bill" && <>
+      <label>First due date<input type="date" name="due_date" required defaultValue={plan?.due_date || today}/></label>
+      <label>Repeats<select name="cadence" defaultValue={plan?.cadence || "monthly"}>
+        <option value="weekly">Weekly</option><option value="monthly">Monthly</option>
+        <option value="quarterly">Quarterly</option><option value="yearly">Yearly</option>
+      </select></label>
+    </>}
     {kind==="budget" && <>
       <label>Starts<input type="date" name="period_start" required defaultValue={budget?.period_start || today.slice(0,8)+"01"}/></label>
       <label>Ends<input type="date" name="period_end" required defaultValue={budget?.period_end || localDay(new Date(+today.slice(0,4),+today.slice(5,7),0))}/></label>
@@ -47,10 +56,11 @@ function Editor({row, kind, currency, save, cancel, busy}:{
   </form>;
 }
 
-function Dashboard({rows,plans,currency,month}:{rows:Tx[];plans:Plan[];currency:string;month:string}) {
+function Dashboard({rows,plans,budgets,currency,month}:{rows:Tx[];plans:Plan[];budgets:Budget[];currency:string;month:string}) {
   const data = summary(rows,plans,currency,month);
+  const rating = health(data,budgets,rows,currency,month);
   const bills = plans.filter(p => p.currency===currency && p.kind==="bill" && p.due_date)
-    .map(p=>({...p, next:nextBill(p.due_date!,localDay())})).sort((a,b)=>a.next.localeCompare(b.next));
+    .map(p=>({...p, next:nextBill(p.due_date!,localDay(),p.cadence)})).sort((a,b)=>a.next.localeCompare(b.next));
   const recorded = data.income.gt(0) || data.expenses.gt(0);
   return <>
     <div className="metrics">{[["Recorded income",data.income],["Recorded expenses",data.expenses],["Net cash flow",data.net],["Net worth today",data.worth]].map(([label,v],idx)=>
@@ -62,18 +72,21 @@ function Dashboard({rows,plans,currency,month}:{rows:Tx[];plans:Plan[];currency:
         {!data.categories.length && <p>No expenses recorded for this month and currency.</p>}
         <Link to="/transactions">View transactions <ArrowUpRight/></Link>
       </section>
-      <section className="finance-card"><h2>Savings health</h2>
-        <strong className="score">{data.score == null ? "—" : data.score+" / 100"}</strong>
-        <p>{data.score == null ? "Record both income and expenses to see a score." : "You kept "+data.net.div(data.income).mul(100).toFixed(1)+"% of recorded income."}</p>
-        <small>Illustrative only. Saving 20% earns 100 points, breaking even or spending more earns 0. Missing entries can skew this measure.</small>
+      <section className="finance-card"><h2>Financial health</h2>
+        <strong className="score">{rating == null ? "—" : rating.score+" / 100"}</strong>
+        <p>{rating == null ? "Record both income and expenses to see a score." : "Recorded savings rate · "+data.net.div(data.income).mul(100).toFixed(1)+"%"}</p>
+        {rating && <p>{rating.count ? rating.within+" of "+rating.count+" monthly budgets within limit" : "Based on savings alone. No full-month budgets found."}</p>}
+        <small>Illustrative only. Savings earn 0 points at break-even and 100 at 20% or above. {rating?.count ? "Savings count for 70% and the share of budgets within limit for 30%. " : ""}Incomplete records can skew this score.</small>
       </section>
       <section className="finance-card"><h2>Upcoming bills</h2>
-        {bills.length ? bills.map(p=><p key={p.id}>{p.next} · {p.name} · {amount(p.amount)}</p>) : <p>No monthly bills added in {currency}.</p>}
+        {bills.length ? bills.map(p=><p key={p.id}>{p.next} · {p.name} · {amount(p.amount)} · {p.cadence}</p>) : <p>No recurring payments added in {currency}.</p>}
         <Link to="/plans">Manage plans <ArrowUpRight/></Link>
       </section>
       <section className="finance-card"><h2>Expenses to review</h2>
         {data.alerts.length ? data.alerts.map(r=><p key={r.id}>{r.occurred_on} · {r.description || r.category} · {amount(r.amount)}</p>) : <p>No unusually large payments identified.</p>}
         <small>Flags expenses over twice the category median using at least three earlier payments before this month.</small>
+        {data.increases.map(r=><p key={r.category}>{r.category} rose {r.percent.toString()}% from {amount(r.prior)} last month to {amount(r.current)}.</p>)}
+        <small>Also flags category totals up at least 50% from the previous calendar month when both months have entries.</small>
       </section>
     </div>
     <small>Net worth uses the latest assets and liabilities you entered under Budgets & goals. Portfolio holdings are excluded. Monthly figures reflect saved records only.</small>
@@ -95,8 +108,11 @@ export default function FinancePage({view}:{view:string}) {
   const [notice,setNotice] = useState("");
   const [error,setError] = useState("");
   const [limit,setLimit] = useState(50);
-  const [type,setType] = useState("");
-  const [filter,setFilter] = useState("");
+  const [params] = useSearchParams();
+  const [type,setType] = useState(params.get("type")==="debit" ? "debit" : "");
+  const [filter,setFilter] = useState(params.get("currency") || "");
+  const [start,setStart] = useState(params.get("start") || "");
+  const [end,setEnd] = useState(params.get("end") || "");
   async function request(path:string,method="GET",payload?:unknown) {
     const multipart = payload instanceof FormData;
     const res = await apiFetch("/api"+path,{method,headers:multipart ? authHeadersMultipart(token) : authHeaders(token),
@@ -142,11 +158,12 @@ export default function FinancePage({view}:{view:string}) {
       });
     }}><Trash2/></button></div>;
   }
-  const currencies = [...new Set(["INR",currency,...[...rows,...plans].map(r=>r.currency)])];
+  const currencies = [...new Set(["INR",currency,filter,...[...rows,...plans].map(r=>r.currency)].filter(Boolean))];
   const filtered = rows.filter(r=>(!filter || r.currency===filter) && (!type || (type==="debit" ? +r.amount<0 : +r.amount>0))
+    && (!start || r.occurred_on >= start) && (!end || r.occurred_on <= end)
     && [r.category,r.description,r.occurred_on,r.amount,r.currency].join(" ").toLowerCase().includes(query.toLowerCase()));
   return <main className="finance">
-    <nav><Link to="/chat"><ArrowLeft/>Chat</Link>{Object.entries(pages).map(([id,name])=><NavLink key={id} to={"/"+id}>{name}</NavLink>)}</nav>
+    <FinanceNav/>
     <header><h1>{pages[view]}</h1>
       {view==="dashboard" && <><input aria-label="Month" type="month" value={month} onChange={e=>e.target.value && setMonth(e.target.value)}/>
         <select aria-label="Currency" value={currency} onChange={e=>setCurrency(e.target.value)}>{currencies.map(c=><option key={c}>{c}</option>)}</select></>}
@@ -158,7 +175,7 @@ export default function FinancePage({view}:{view:string}) {
     {busy && <p role="status">Working…</p>}
     {notice && <p role="status">{notice}</p>}
     {editor && <Editor key={editor.kind+(editor.row?.id || "")} {...editor} save={save} cancel={()=>setEditor(undefined)} currency={currency} busy={busy}/>}
-    {view==="dashboard" && !busy && !error && <Dashboard rows={rows} plans={plans} currency={currency} month={month}/>}
+    {view==="dashboard" && !busy && !error && <Dashboard rows={rows} plans={plans} budgets={budgets} currency={currency} month={month}/>}
     {view==="transactions" && <>
       <details className="finance-card"><summary>Review a bank statement PDF</summary>
         <p>Use a text PDF with debit and credit columns or signed amounts. Check the dates, currency and signs before saving. Negative amounts are expenses.</p>
@@ -182,6 +199,11 @@ export default function FinancePage({view}:{view:string}) {
       <div className="finance-tools"><input type="search" placeholder="Search entries or dates…" aria-label="Search transactions" value={query} onChange={e=>setQuery(e.target.value)}/>
         <select aria-label="Filter currency" value={filter} onChange={e=>setFilter(e.target.value)}><option value="">All currencies</option>{currencies.map(c=><option key={c}>{c}</option>)}</select>
         <select aria-label="Filter type" value={type} onChange={e=>setType(e.target.value)}><option value="">All entries</option><option value="debit">Expenses</option><option value="credit">Income</option></select></div>
+      <div className="finance-tools">
+        <label>From<input type="date" value={start} max={end || undefined} onChange={e=>setStart(e.target.value)}/></label>
+        <label>Through<input type="date" value={end} min={start || undefined} onChange={e=>setEnd(e.target.value)}/></label>
+        <button onClick={()=>{setStart("");setEnd("");setType("");setFilter("");setQuery("");}}>Clear filters</button>
+      </div>
       <section className="finance-card">{filtered.slice(0,limit).map(r=><div className="ledger-row" key={r.id}>
         <div><strong>{r.description || r.category || "Transaction"}</strong><small>{r.occurred_on} · {r.category || "Uncategorized"}</small></div>
         <b>{r.currency} {amount(r.amount)}</b>{actions(r)}</div>)}
@@ -198,7 +220,7 @@ export default function FinancePage({view}:{view:string}) {
             <small>Matches this category name exactly, ignoring case.</small></> : <p>Edit to confirm the currency for this budget.</p>}{actions(b)}</section>;
       })}
       {plans.map(p=><section className="finance-card" key={p.id}><small>{names[p.kind]}</small><h2>{p.name}</h2><b>{p.currency} {amount(p.amount)}</b>
-        {p.kind==="bill" && p.due_date && <p>Next due {nextBill(p.due_date,localDay())}</p>}
+        {p.kind==="bill" && p.due_date && <p>Next due {nextBill(p.due_date,localDay(),p.cadence)} · {p.cadence}</p>}
         {p.kind==="goal" && <><progress aria-label={p.name} max={+p.amount} value={+p.saved}/><p>{amount(p.saved)} saved · {amount(p.monthly)} monthly</p><small>{goalDate(p,localDay())} assuming monthly contributions and no interest.</small></>}
         {actions(p)}</section>)}
       {!budgets.length && !plans.length && !busy && <p>Add a spending limit, a savings goal, a bill or a balance above. Plans never create payments.</p>}

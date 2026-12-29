@@ -30,12 +30,15 @@ class PlanInput(BaseModel):
     saved: Decimal = Field(default=Decimal(0), ge=0, max_digits=14, decimal_places=2)
     monthly: Decimal = Field(default=Decimal(0), ge=0, max_digits=14, decimal_places=2)
     due_date: date | None = None
+    cadence: Literal["weekly", "monthly", "quarterly", "yearly"] = "monthly"
 
     @model_validator(mode="after")
     def validate_plan(self):
         self.name = self.name.strip()
         if not self.name or (self.kind == "bill" and not self.due_date):
-            raise ValueError("Enter a name and a first due date for monthly bills.")
+            raise ValueError("Enter a name and a first due date for recurring bills.")
+        if self.kind != "bill" and self.cadence != "monthly":
+            raise ValueError("Only bills can have a payment schedule.")
         if self.kind != "goal" and (self.saved or self.monthly):
             raise ValueError("Savings apply only to goals.")
         return self

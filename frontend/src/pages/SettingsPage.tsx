@@ -1,6 +1,7 @@
 import { FormEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowLeft, ArrowLeftRight, ChartNoAxesCombined, FileText, UserRound } from "lucide-react";
 import Brand from "../components/Brand";
+import { FinanceNav } from "./FinancePage";
 import { validateTransactionCsv } from "../lib/imports";
 import { Link, useLocation } from "react-router-dom";
 import { useAuth } from "../lib/auth";
@@ -273,9 +274,10 @@ export default function SettingsPage() {
     }
   }
 
+  const standalone = pathname === "/portfolio";
   return (
-    <div className="settings-page">
-      <aside className="settings-nav">
+    <div className={standalone ? "finance" : "settings-page"}>
+      {standalone ? <FinanceNav/> : <aside className="settings-nav">
         <Link to="/chat"><Brand/></Link>
         <Link to="/chat" className="back-link"><ArrowLeft/> Back to chat</Link>
         <h1>Settings</h1>
@@ -283,8 +285,9 @@ export default function SettingsPage() {
           {sections.map(({ id, title, icon: Icon }) =>
             <Link key={id} to={"/settings#" + id} aria-current={view === id ? "page" : undefined}><Icon/>{title}</Link>)}
         </nav>
-      </aside>
-      <main className="settings-content">
+      </aside>}
+      <main className={standalone ? undefined : "settings-content"}>
+      {standalone && <header><h1>Portfolio</h1></header>}
 
       {(status || error) && (
         <div className="settings-feedback">
@@ -293,7 +296,7 @@ export default function SettingsPage() {
         </div>
       )}
 
-      <div className="settings-grid">
+      <div className={standalone ? undefined : "settings-grid"}>
         <section hidden={view !== "profile"} className="settings-card">
           <h2>Financial profile</h2>
           <p className="muted">Used by budget and investment agents for personalized advice.</p>
@@ -373,7 +376,7 @@ export default function SettingsPage() {
         </section>
 
         <section hidden={view !== "portfolio"} className="settings-card">
-          <h2>Investment portfolio</h2>
+          <h2>{standalone ? "Holdings" : "Investment portfolio"}</h2>
           <p className="muted">
             Store your holdings here. FinMate uses quantity and average cost to calculate unrealized P/L from live prices.
           </p>
@@ -474,7 +477,7 @@ export default function SettingsPage() {
           })()}
         </section>
 
-        <div hidden={view !== "invoices"}>
+        {!standalone && <div hidden={view !== "invoices"}>
         <InvoiceImportPanel active={view === "invoices"} onStatus={setStatus} onError={setError} />
 
         <section className="settings-card">
@@ -484,7 +487,7 @@ export default function SettingsPage() {
             Download sample PDF
           </button>
         </section>
-        </div>
+        </div>}
       </div>
       </main>
     </div>

@@ -76,6 +76,9 @@ def _ensure_otp_hash_schema(target_engine=None) -> None:
 
 def init_db() -> None:
     Base.metadata.create_all(bind=engine)
+    if "cadence" not in {c["name"] for c in inspect(engine).get_columns("financial_plans")}:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE financial_plans ADD COLUMN cadence VARCHAR(12) DEFAULT 'monthly' NOT NULL"))
     if "currency" not in {c["name"] for c in inspect(engine).get_columns("budgets")}:
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE budgets ADD COLUMN currency VARCHAR(8) NULL"))
