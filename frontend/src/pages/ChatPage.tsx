@@ -1,3 +1,4 @@
+import SpendingChart from "../components/SpendingChart";
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUp, ArrowUpRight, ChartPie, ChevronDown, FileText, Menu, PanelLeft, Sparkles, TrendingUp, Wallet, X } from "lucide-react";
 import { jobRequest, monitor, pendingJobs, rememberJob, type Job } from "../lib/chatJobs";
@@ -252,7 +253,7 @@ export default function ChatPage({ visible = true }: { visible?: boolean }) {
       el.scrollTop += target.getBoundingClientRect().top - el.getBoundingClientRect().top - 10;
       shouldAutoScrollRef.current = false;
     } else el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-  }, [messages, loading, visible, location.hash]);
+  }, [messages, loading, visible, location.hash, pending?.preview]);
 
   function handleThreadScroll() {
     const el = threadRef.current;
@@ -846,10 +847,13 @@ export default function ChatPage({ visible = true }: { visible?: boolean }) {
                       <>
                         {["up","down"].map(v => <button key={v} aria-pressed={m.metadata?.rating === v} onClick={() => void rate(m,v)}>{v === "up" ? "Helpful" : "Needs work"}</button>)}
                         {messages[i-1]?.role === "user" && !messages[i-1]?.metadata?.source &&
-                          <button disabled={busy} onClick={() => void send(messages[i-1].content, m.agent ?? "")}>Regenerate</button>}
+                          <button disabled={busy} onClick={() => void send(m.metadata?.resolved_question || messages[i-1].content, m.agent ?? "")}>Regenerate</button>}
                         {i === messages.length-1 && m.metadata?.period_start &&
                           ["transaction_aggregate", "transaction_aggregate_no_match", "deterministic_spending_report"].includes(m.metadata.source) &&
                           ["Last month", "Break it down", "In total"].map(q =>
+                          <button disabled={busy} key={q} onClick={() => void send(q, "budget_planner")}>{q}</button>)}
+                        {i === messages.length-1 && m.metadata?.source==="recorded_cash_flow" &&
+                          ["Last month", "This month", "Last 7 days"].map(q =>
                           <button disabled={busy} key={q} onClick={() => void send(q, "budget_planner")}>{q}</button>)}
                       </>}
                   </div>}
@@ -862,7 +866,7 @@ export default function ChatPage({ visible = true }: { visible?: boolean }) {
             <div className="bubble-row assistant">
               <div className="bubble assistant" role="status">
                 <strong>{pending?.stage || "Sending…"}</strong>
-                {pending?.preview && <details><summary>Unverified draft</summary><p>{pending.preview}</p></details>}
+                {pending?.preview && <div className="live-draft"><small>Draft · Figures may change during review</small><p>{pending.preview}</p></div>}
                 {pending?.jobId && <button className="stop-reply" onClick={() => token && void jobRequest(token, pending.jobId, undefined, true).catch(() => setError("Could not stop reply."))}>Stop</button>}
               </div>
             </div>
@@ -938,17 +942,4 @@ export default function ChatPage({ visible = true }: { visible?: boolean }) {
       )}
     </div>
   );
-}
-
-function SpendingChart({metadata}: {metadata: Record<string,string>}) {
-  if (!metadata.chart) return null;
-  let rows: [string,string,string][];
-  try { rows = JSON.parse(metadata.chart); } catch { return null; }
-  if (!Array.isArray(rows) || rows.length < 2 || !rows.every(r => Array.isArray(r) && Number.isFinite(+r[2]))) return null;
-  return <details className="spend-chart" open><summary>Spending by category</summary>
-    {rows.map(([code, name, amount],i) => <div key={i}>
-      <span>{name} · {code} {amount}</span>
-      <progress value={+amount} max={Math.max(...rows.filter(r => r[0] === code).map(r => +r[2]),1)}/>
-    </div>)}
-  </details>;
 }

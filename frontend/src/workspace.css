@@ -1,4 +1,12 @@
 :root { --surface:white; }
+.live-draft small, .spending-card small { color:var(--muted); }
+.spending-card { display:grid; gap:14px; margin:16px 0; width:min(480px,100%); border:1px solid var(--border); background:var(--surface); padding:18px; border-radius:16px; font-size:14px; }
+.spend-heading,.spend-controls { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; }
+.spend-heading strong { display:block; font-size:25px; letter-spacing:-.03em; font-variant-numeric:tabular-nums; }
+.spend-heading select { width:auto; padding:6px; }
+.spend-controls button { color:var(--primary); background:var(--sage); padding:5px 9px; }
+.spending-card .category-bar { grid-template-columns:minmax(0,1fr) auto; overflow-wrap:anywhere; }
+.spending-card a { border-top:1px solid var(--border); padding-top:10px; }
 .sidebar { overflow-y:auto; }
 .sidebar .tools { grid-template-columns:1fr 1fr; gap:4px; }
 .sidebar .tools a { flex-direction:column; text-align:center; gap:4px; font-size:12px; padding:7px 1px; }

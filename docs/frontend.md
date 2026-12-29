@@ -15,7 +15,7 @@ The application is organized around authenticated pages and reusable chat/invoic
 | `/chat` | Main assistant and conversation interface |
 | `/dashboard` | Select a month and currency to review cash flow, spending and unusual expenses |
 | `/transactions` | Search, add, edit and delete entries or review a bank statement PDF |
-| `/plans` | Category budgets, monthly bills, savings goals, assets and liabilities |
+| `/plans` | Category budgets, recurring bills, savings goals, assets and liabilities |
 | `/receipts` | Search saved invoice attachments and return to the original chat |
 | `/portfolio` | Manage holdings and prices |
 | `/settings` | Financial profile, imports, portfolio and Invoice Studio |
@@ -47,13 +47,17 @@ The backend response contains machine-readable agent tags and a JSON metadata ta
 
 A prompt appears in **Recent chats** as soon as it is sent. Switch chats or open another page while it runs. A reply moves from **Replying…** to **Reply ready**. After the server accepts a prompt, the tab stores its job ID and can reconnect on refresh. Refreshing before acceptance or restarting the backend can interrupt recovery. Check history before resending. Stop returns the prompt to the composer if the server has not saved the reply yet.
 
-**Edit & resend** copies a prompt into the composer. **Regenerate** submits another turn and preserves history. Rate an answer with **Helpful** or **Needs work**. The optional draft preview may change during validation. Search matches chat titles and message text. Pins are local to this browser and account. Switch themes in the sidebar.
+**Edit & resend** copies a prompt into the composer. **Regenerate** submits another turn and uses the resolved question for short spending follow-ups. Rate an answer with **Helpful** or **Needs work**. Draft text streams while the model writes. Validation can replace a draft. Search matches chat titles and message text. Pins are local to this browser and account. Switch themes in the sidebar.
+
+Spending cards show one currency at a time. For multiple categories, toggle between amounts and percentage shares. Smaller categories beyond the first eight are grouped together. The transaction link opens all debits for the displayed currency and period.
 
 ### Reading financial figures
 
 Dashboard values use the selected currency. Net worth uses current manually entered assets minus liabilities and excludes portfolio holdings. The savings score runs from zero at break-even to 100 at a 20% savings rate. It requires both recorded income and expenses. Unusual expenses exceed twice the earlier category median, based on at least three debits before the selected month.
 
-Budget limits match category names ignoring case and apply across the inclusive date range. Edit older budgets to confirm their currency. Goal forecasts assume fixed monthly deposits without interest. Monthly bills keep the original day where possible and use the last day of shorter months. Bills do not automatically create payments.
+When full-month category limits exist, the illustrative health score weights savings at 70% and the percentage of limits met at 30%. Otherwise the savings score stands alone. A separate alert highlights categories up at least 50% versus the previous calendar month when both have expenses. Partial records can distort either comparison.
+
+Budget limits match category names ignoring case and apply across the inclusive date range. Edit older budgets to confirm their currency. Goal forecasts assume fixed monthly deposits without interest. Bills can repeat weekly, monthly, quarterly or yearly. Month-based schedules keep the original day where possible and use the last day of shorter months. Bills do not automatically create payments.
 
 For a bank statement, open **Transactions → Review a bank statement PDF**. Choose the currency, review the extracted dates and signed values, and select **Import reviewed rows**. Use CSV for scanned statements or layouts without reliable debit and credit indicators. For a receipt or invoice, use the chat attachment menu instead.
 

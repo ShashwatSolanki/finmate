@@ -1,9 +1,12 @@
 """Per-request progress. Direct API and CLI callers need no queue."""
 import re
+import time
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from threading import Event, Lock
 from uuid import UUID, uuid4
+
+from app.agents.text_utils import answer_prose
 
 
 @dataclass
@@ -19,6 +22,9 @@ class Job:
     cancelled: Event = field(default_factory=Event)
     lock: Lock = field(default_factory=Lock)
     committed: bool = False
+    submitted: float = field(default_factory=time.monotonic)
+    queue_ms: int = 0
+    first_token_ms: int | None = None
 
 
 current_job: ContextVar[Job | None] = ContextVar("current_job", default=None)
@@ -59,7 +65,9 @@ def generation_options(tokenizer, *, selector=False):
             self.buffer += text
             prose = re.sub(r"^\s*\[AGENT:[^\]]*\]", "", self.buffer).strip()
             if not prose.startswith("["):
-                job.draft = prose.partition("{")[0].strip()[:3500]
+                job.draft = answer_prose(prose)[:3500]
+                if job.draft and job.first_token_ms is None:
+                    job.first_token_ms = round((time.monotonic() - job.submitted) * 1000)
 
     def cancelled(input_ids, scores, **kwargs):
         return job.cancelled.is_set()

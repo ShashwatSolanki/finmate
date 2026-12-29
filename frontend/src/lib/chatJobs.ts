@@ -28,7 +28,38 @@ export async function jobRequest(token: string, id = "", body?: Job["request"], 
   return response.json();
 }
 
+export async function* frames(body: ReadableStream<Uint8Array>) {
+  const reader = body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  try {
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      buffer += value;
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+      for (const line of lines) if (line.trim()) yield JSON.parse(line) as Job;
+    }
+    if (buffer.trim()) yield JSON.parse(buffer) as Job;
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
 export async function monitor(token: string, job: Job, progress: (job: Job) => void) {
+  if (!job.cancelled && !job.error && !job.result) {
+    progress(job);
+    try {
+      const res = await apiFetch("/api/chat/jobs/" + job.id + "/events", {headers:authHeaders(token)});
+      if (res.ok && res.body && res.headers.get("content-type")?.includes("application/x-ndjson")) {
+        for await (const frame of frames(res.body)) {
+          job = {...job, ...frame};
+          if (job.cancelled || job.result || job.error) break;
+          progress(job);
+        }
+      }
+    } catch { /* Recover the same job by ID if a proxy interrupted streaming. */ }
+  }
   let retries = 0;
   for (;;) {
     if (job.cancelled) throw new Error("Reply stopped. Your draft is ready to edit.");

@@ -17,8 +17,8 @@ Multi-agent personal finance assistant: **FastAPI + PostgreSQL** backend, **Reac
 - **Onboarding** — income, goals, risk, location stored as retrievable memory
 - **Dashboard** — monthly income, expenses, cash flow, spending breakdowns, upcoming bills, unusual payments and net worth from entered balances
 - **Transactions** — add, edit, search, filter and delete entries. Preview bank statements from text PDFs or import a CSV
-- **Chat** — queue, stop or resume replies, rate answers and ask follow-ups by date or category
-- **Budgets & goals** — track category limits, estimate savings dates and manage recurring bills by currency
+- **Chat** — watch drafts stream, stop or resume replies, rate answers and explore spending charts by currency, date or category
+- **Budgets & goals** — track category limits, estimate savings dates and schedule weekly, monthly, quarterly or yearly bills
 - **Receipts** — find uploaded invoices, open the original chat and choose whether to save an expense
 - **Investment** — ticker/company detection, Yahoo Finance data, portfolio grounding, risk-based allocation
 - **Invoice** — chat-created drafts with PDF/CSV exports; PDF/image/invoice-CSV parsing; editable Invoice Studio; saved upload context for follow-up questions; receipt total/tax reconciliation warnings
@@ -66,6 +66,8 @@ transactions   + holdings      + OCR + PDF/CSV
 ### Core design principle
 
 Deterministic code and stored financial data are authoritative for operations such as transaction aggregation, portfolio valuation, invoice totals, routing safeguards and exports. The local LLM is an optional generation/synthesis layer with deterministic fallbacks.
+
+Try “Spending yesterday”, then “What about food?” and “And last month?” in the same chat. Select **Show shares** on a multi-category answer or open the linked expenses for that period. For a personalized savings scenario, enter your monthly income, record current expenses and set a monthly goal contribution in **Budgets & goals**. Ask “How can I save more?” See the [AI guide](docs/ai-system.md) and [evaluation results](docs/evaluation.md) for limitations.
 
 The current agentic workflow is **bounded**, not a recursive AutoGPT loop.
 

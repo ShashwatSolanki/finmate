@@ -1,4 +1,6 @@
 """Single-process inference queue. Only opaque job IDs are stored by the client."""
+import asyncio
+import json
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -7,6 +9,8 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
+from fastapi.encoders import jsonable_encoder
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -26,6 +30,7 @@ log = logging.getLogger(__name__)
 def _run(job: Job):
     token = current_job.set(job)
     started = time.monotonic()
+    job.queue_ms = round((started - job.submitted) * 1000)
     try:
         checkpoint("Checking records")
         with SessionLocal() as db:
@@ -83,6 +88,33 @@ def status(job_id: UUID, current: User = Depends(get_current_user)):
     job = _owned(job_id, current.id)
     return {"id": job.id, "stage": job.stage, "draft": job.draft, "request": job.request,
             "result": job.result, "error": job.error, "cancelled": job.cancelled.is_set()}
+
+
+async def _events(job):
+    """Send only changes, with a heartbeat for idle proxies."""
+    previous = None
+    last_frame = 0
+    while True:
+        frame = {"id": str(job.id), "stage": job.stage, "draft": job.draft,
+                 "error": job.error, "cancelled": job.cancelled.is_set()}
+        if job.result:
+            frame["result"] = jsonable_encoder(job.result)
+        if frame != previous or time.monotonic() - last_frame >= 10:
+            yield json.dumps(frame, ensure_ascii=False) + "\n"
+            previous = frame
+            last_frame = time.monotonic()
+        if frame.get("result") or frame["error"] or frame["cancelled"]:
+            return
+        await asyncio.sleep(0.10)
+
+
+@router.get("/jobs/{job_id}/events")
+def events(job_id: UUID, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    job = _owned(job_id, current.id)
+    # Release the read transaction before waiting for inference.
+    db.close()
+    return StreamingResponse(_events(job), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
 @router.delete("/jobs/{job_id}")

@@ -100,7 +100,7 @@ This design prevents a model failure from making the application unusable.
 11. The response contract is enforced.
 12. Confidence metadata is calculated.
 13. Useful conversation data is persisted.
-14. The frontend polls for progress and renders the final response after persistence. Cancellation before commit rolls back the turn.
+14. The browser reads a stream of progress updates and provisional text. If the stream ends early it polls the same job. Only the persisted answer is final. Cancellation before commit rolls back the turn.
 
 ## 5. Response contract
 

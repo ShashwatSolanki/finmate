@@ -10,6 +10,11 @@ const METADATA_LABELS: Record<string, string> = {
   window_days: "Window (days)",
   categories_found: "Categories found",
   source: "Source",
+  fallback_detail: "Why a backup answer was used",
+  tool_fallback: "Why lookup selection changed",
+  latency_ms: "Processing time (ms)",
+  queue_ms: "Time queued (ms)",
+  first_token_ms: "Time to first draft text (ms)",
   rag_injected: "RAG injected",
 };
 

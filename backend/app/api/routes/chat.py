@@ -17,7 +17,7 @@ from app.api.deps import get_current_user
 from app.api.routes.conversations import _session_for_user, _title_from_message
 from app.db.models import ChatMessage, ChatSession, MemoryChunk, User
 from app.db.session import get_db
-from app.generation import checkpoint, commit_reply
+from app.generation import checkpoint, commit_reply, current_job
 from app.config import settings
 from app.rag.memory_store import search_memory
 
@@ -62,7 +62,7 @@ def _contains_raw_agent_trace(text: str) -> bool:
             r"\[\s*tokenized_tools\s*\]|\btools_needed\s*=|\btool_name\s*=|"
             r"\bAgent\s+(?:says|responds with)\b|\bAdditional tools:|\bRisk discussion:|"
             r"\bRAG chunks used\b|\bconfidence factors\b|"
-            r"\bexecution path\s*(?:rules|specialist|agentic)\b",
+            r"\bexecution path\s*(?:rules|specialist|agentic)\b|(?:^|\n)\s*tools needed\s*:",
             text or "",
             re.I,
         )
@@ -383,10 +383,15 @@ def chat_message(
     if question != body.message:
         meta["resolved_question"] = question
     meta["latency_ms"] = str(round((time.perf_counter() - started) * 1000))
-    if "llm" in meta.get("source", "") or meta.get("selection") == "model":
+    job = current_job.get()
+    if job:
+        meta["queue_ms"] = str(job.queue_ms)
+        if job.first_token_ms is not None:
+            meta["first_token_ms"] = str(job.first_token_ms)
+    if "llm" in meta.get("source", "") or meta.get("selection") == "model" or meta.get("fallback_reason"):
         from app.ml.finmate import model_version
         meta["model_version"] = model_version()
-    meta["prompt_version"] = "finance-2"
+    meta["prompt_version"] = "finance-3"
     meta["rag_chunks_used"] = str(len(ctx_docs))
     meta["recent_turns_injected"] = str(min(3, len(re.findall(r"(?m)^User: ", recent_context or ""))))
     meta["onboarding_injected"] = "true" if onboarding_context else "false"
