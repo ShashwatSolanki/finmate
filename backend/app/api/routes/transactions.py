@@ -14,7 +14,7 @@ from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
-from app.db.models import MemoryChunk, Transaction, User
+from app.db.models import ChatMessage, ChatSession, MemoryChunk, Transaction, User
 from app.db.session import get_db
 
 router = APIRouter()
@@ -501,3 +501,42 @@ def export_transactions_csv(
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="finmate-transactions.csv"'},
     )
+
+def _modify(transaction_id, db, current, body=None):
+    tx = db.scalar(select(Transaction).where(
+        Transaction.user_id == current.id, Transaction.id == transaction_id).with_for_update())
+    if tx is None:
+        raise HTTPException(404, "Transaction not found.")
+    linked = db.scalars(select(ChatMessage).join(ChatSession).where(
+        ChatSession.user_id == current.id,
+        ChatMessage.metadata_["transaction_id"].as_string() == str(transaction_id))).all()
+    if body:
+        if linked and body.amount >= 0:
+            raise HTTPException(422, "A receipt must remain an expense.")
+        for key, value in body.model_dump().items():
+            setattr(tx, key, value)
+    else:
+        db.delete(tx)
+    for message in linked:
+        meta = dict(message.metadata_)
+        if body:
+            meta.update(expense_date=body.occurred_on.isoformat(), expense_category=body.category or "",
+                        expense_amount=f"{abs(body.amount):.2f}", expense_currency=body.currency)
+        else:
+            for key in ("transaction_id", "expense_date", "expense_amount", "expense_category", "expense_currency"):
+                meta.pop(key, None)
+        message.metadata_ = meta
+    db.commit()
+    return tx if body else Response(status_code=204)
+
+
+@router.put("/{transaction_id}", response_model=TransactionOut)
+def update_transaction(transaction_id: uuid.UUID, body: TransactionCreate,
+                       db: Session = Depends(get_db), current: User = Depends(get_current_user)):
+    return _modify(transaction_id, db, current, body)
+
+
+@router.delete("/{transaction_id}", status_code=204)
+def delete_transaction(transaction_id: uuid.UUID, db: Session = Depends(get_db),
+                       current: User = Depends(get_current_user)):
+    return _modify(transaction_id, db, current)

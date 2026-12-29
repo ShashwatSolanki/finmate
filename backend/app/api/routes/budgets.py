@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.api.routes.transactions import Currency
 from app.api.deps import get_current_user
 from app.db.models import Budget, User
 from app.db.session import get_db
@@ -15,6 +16,7 @@ router = APIRouter()
 
 
 class BudgetFields(BaseModel):
+    currency: Currency | None = None
     category: str = Field(..., min_length=1, max_length=64)
     limit_amount: Decimal = Field(..., gt=0, max_digits=14, decimal_places=2)
     period_start: date
@@ -40,6 +42,7 @@ class BudgetCreate(BudgetFields):
 
 
 class BudgetUpdate(BaseModel):
+    currency: Currency | None = None
     category: str | None = Field(default=None, min_length=1, max_length=64)
     limit_amount: Decimal | None = Field(default=None, gt=0, max_digits=14, decimal_places=2)
     period_start: date | None = None

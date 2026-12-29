@@ -76,6 +76,9 @@ def _ensure_otp_hash_schema(target_engine=None) -> None:
 
 def init_db() -> None:
     Base.metadata.create_all(bind=engine)
+    if "currency" not in {c["name"] for c in inspect(engine).get_columns("budgets")}:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE budgets ADD COLUMN currency VARCHAR(8) NULL"))
     _ensure_chat_message_metadata_column()
     _ensure_auth_schema()
     _ensure_otp_hash_schema()
