@@ -2,6 +2,10 @@
 
 This document tracks security-specific behavior and deployment checks. It is not a penetration-test report or a guarantee that the application is vulnerability-free.
 
+## Open dependency advisory
+
+Both manifests pin Pillow 13.0.0. The [ImageMath advisory](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9) listed no patched release at review time. Application code does not call ImageMath. Both CI audits remain enabled and run independently so an advisory cannot prevent the test suites from running. Update both pins and retest uploads when a compatible patch is available.
+
 ## Implemented in the hardening branch
 
 - Backend and lightweight staging environments update `python-multipart`, Pillow, PyMuPDF, `python-dotenv`, PDFMiner (through `pdfplumber`), FastAPI/Starlette, and Sentence Transformers/Transformers. JWT handling was moved from `python-jose` (which pulls `ecdsa`) to PyJWT after the new dependency audit identified known advisories in the previous tree.
