@@ -7,6 +7,9 @@ export type ChatTurn = {
   phase: "pending" | "ready" | "failed";
   error?: string;
   draft?: string;
+  jobId?: string;
+  stage?: string;
+  preview?: string;
 };
 
 export type ChatTurns = Record<string, ChatTurn>;

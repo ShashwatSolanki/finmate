@@ -2,9 +2,15 @@
 
 ## 1. Purpose
 
-FinMate uses a small local language model together with deterministic specialist agents.
+FinMate uses a small local language model alongside specialist agents that calculate financial figures from saved records.
 
-The AI system is intentionally designed so that financial operations do not depend entirely on generated text.
+### Spending and coaching
+
+The assistant resolves short follow-ups against the latest assistant message in the same conversation. For example, ask “How much did I spend on food yesterday?” and then “And last week?” The second turn retains the food category. It also recognizes common Hinglish phrases such as “Is mahine khane pe kitna kharch kiya?” Calendar weeks start on Monday. Explicit dates support ISO and day-first formats, with both endpoints included.
+
+The server looks up recorded amounts, budgets, goals, bills and entered balances for the authenticated account. For a small set of ambiguous account questions the model can select a read-only lookup from a fixed list. An unknown choice prompts clarification. The model cannot choose an account or supply a database query.
+
+Budget coaching uses relevant saved plans and checks the generated text for unsupported monetary amounts and missed constraints. These checks are heuristic. A rejected answer can fall back to targeted guidance. Response details include the source, prompt version and processing time. Model-backed responses include the base model and adapter file timestamp where available. Feedback is stored with the answer and is never automatically used for training.
 
 ## 2. Base model
 

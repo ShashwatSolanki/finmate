@@ -237,6 +237,7 @@ export async function apiFetch(path: string, init: RequestInit = {}): Promise<Re
 }
 
 export type ChatResponse = {
+  message_id?: string;
   agent: string;
   reply: string;
   planned_steps: string[];

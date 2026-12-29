@@ -1,5 +1,23 @@
 # Evaluation & Testing
 
+## Workspace regression checks
+
+Run `pytest -q` from the backend environment. In `frontend`, run `npm ci`, `npm test`, `npm run build`, `npx playwright install chromium` and `npm run test:browser`. The browser check starts Vite and simulates API responses to exercise conversation switching, refresh recovery, stopping a reply, dark mode and the mobile ledger. Set `CHROME_PATH` to use an existing Chrome executable.
+
+## Optional local model experiments
+
+Run these commands from the repository root with an existing local Qwen base model cache, the FinMate adapter and training dependencies installed. Each command needs a new output location. The scripts do not register generated adapters with the app.
+
+```text
+python training/scripts/tune_coaching.py --mode sft --output checkpoints/coaching-sft
+python training/scripts/tune_coaching.py --mode dpo --adapter checkpoints/coaching-sft --output checkpoints/coaching-dpo
+python research/evaluation/compare_local.py /path/to/llama-completion /path/to/model.gguf --output local-results.jsonl
+```
+
+The coaching dataset contains 12 synthetic pairs, including ambiguous requests and Hindi-English follow-ups. The trainer updates LoRA weights in the last two transformer layers by default. Supervised tuning learns from preferred answers. Direct preference optimization uses the starting adapter's log probabilities as a fixed reference. Use `--limit 2` for a short run. Evaluate candidates on held-out prompts before replacing an adapter.
+
+The separate llama.cpp script measures wall time including startup for six synthetic prompts and saves the answers for review. Its pattern matches are a basic check only. In the local Qwen2.5 3B Instruct Q4_K_M trial, five responses matched. The receipt answer failed to distinguish total spending from an individual upload. This result does not establish a quality improvement over the deployed model.
+
 ## 1. Purpose
 
 FinMate uses multiple levels of validation:

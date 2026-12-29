@@ -87,8 +87,8 @@ This design prevents a model failure from making the application unusable.
 
 ## 4. End-to-end chat flow
 
-1. The frontend sends `POST /api/chat/message`.
-2. The JWT is authenticated.
+1. The frontend submits a turn to `POST /api/chat/jobs`. Direct API clients can also use the synchronous `POST /api/chat/message`.
+2. The server authenticates the request. A worker opens its own database session, checks the conversation owner and resolves short spending follow-ups.
 3. Relevant memory is retrieved.
 4. Recent conversation turns are loaded.
 5. The latest onboarding context is loaded.
@@ -100,7 +100,7 @@ This design prevents a model failure from making the application unusable.
 11. The response contract is enforced.
 12. Confidence metadata is calculated.
 13. Useful conversation data is persisted.
-14. The frontend renders the cleaned response and metadata.
+14. The frontend polls for progress and renders the final response after persistence. Cancellation before commit rolls back the turn.
 
 ## 5. Response contract
 

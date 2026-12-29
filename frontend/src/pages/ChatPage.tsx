@@ -1,6 +1,7 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUp, ArrowUpRight, ChartPie, ChevronDown, FileText, Menu, PanelLeft, Sparkles, TrendingUp, Wallet, X } from "lucide-react";
-import { Link } from "react-router-dom";
+import { jobRequest, monitor, pendingJobs, rememberJob, type Job } from "../lib/chatJobs";
+import { Link, useLocation } from "react-router-dom";
 import ChatComposerMenu from "../components/ChatComposerMenu";
 import ChatSidebar from "../components/ChatSidebar";
 import MessageMetadata from "../components/MessageMetadata";
@@ -15,7 +16,6 @@ import {
   parseInvoiceWarnings,
   readApiError,
   type ChatMessage,
-  type ChatResponse,
   type Conversation,
   type StructuredInvoice,
 } from "../lib/api";
@@ -145,6 +145,9 @@ export default function ChatPage({ visible = true }: { visible?: boolean }) {
   const [expandedCsvImports, setExpandedCsvImports] = useState<Record<string, boolean>>({});
 
   const loading = !!activeSessionId && turns[activeSessionId]?.phase === "pending";
+  const pending = activeSessionId ? turns[activeSessionId] : undefined;
+  const jobKey = "finmate.pending." + user?.id;
+  const location = useLocation();
   const busy = loading || importBusy || savingExpense || historyBusy || historyError;
 
   function updateTurn(id: string, turn?: ChatTurn, savedId = id) {
@@ -244,8 +247,12 @@ export default function ChatPage({ visible = true }: { visible?: boolean }) {
     if (!el) return;
     // Scroll only the message pane. scrollIntoView() can bubble scrolling to
     // the page/root and make the fixed chat header appear to disappear.
-    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-  }, [messages, loading, visible]);
+    const target = location.hash && document.getElementById(location.hash.slice(1));
+    if (target && el.contains(target)) {
+      el.scrollTop += target.getBoundingClientRect().top - el.getBoundingClientRect().top - 10;
+      shouldAutoScrollRef.current = false;
+    } else el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  }, [messages, loading, visible, location.hash]);
 
   function handleThreadScroll() {
     const el = threadRef.current;
@@ -333,9 +340,12 @@ export default function ChatPage({ visible = true }: { visible?: boolean }) {
     }
   }
 
-  async function onSend(e: FormEvent) {
+  function onSend(e: FormEvent) {
     e.preventDefault();
-    const prompt = input.trim();
+    void send(input.trim());
+  }
+
+  async function send(prompt: string, selected = agent) {
     if (!token || !prompt || busy) return;
 
     // A first turn receives its permanent session ID only after the server saves it.
@@ -343,7 +353,7 @@ export default function ChatPage({ visible = true }: { visible?: boolean }) {
     const preview = prompt.replace(/\s+/g, " ");
     const turn: ChatTurn = {
       title: conversations.find(c => c.id === id)?.title ?? (preview.length > 60 ? preview.slice(0, 60) + "…" : preview),
-      agent,
+      agent: selected,
       phase: "pending",
       messages: [...messages, {
         id: nextTempMessageId("user"),
@@ -362,25 +372,31 @@ export default function ChatPage({ visible = true }: { visible?: boolean }) {
     setStatus(null);
     shouldAutoScrollRef.current = true;
 
+    await track(id, turn);
+  }
+
+  async function track(id: string, turn: ChatTurn, existing?: Job) {
+    if (!token) return;
+    const messages = turn.messages.slice(0, -1);
+    const prompt = turn.messages[turn.messages.length - 1].content;
+    const activeSessionId = id.startsWith("local-") ? null : id;
+    let jobId = existing?.id;
     try {
-      const res = await apiFetch("/api/chat/message", {
-        method: "POST",
-        headers: authHeaders(token),
-        body: JSON.stringify({
-          message: prompt,
-          agent: agent || undefined,
-          session_id: activeSessionId ?? undefined,
-        }),
+      const job = existing ?? await jobRequest(token, "", {
+        message: prompt, agent: turn.agent || undefined, session_id: activeSessionId ?? undefined
       });
-      if (!res.ok) throw new Error(await readApiError(res, "Message could not be sent."));
-      const data = (await res.json()) as ChatResponse;
-      const savedId = data.session_id ?? activeSessionId;
+      jobId = job.id;
+      rememberJob(jobKey, job.id, true);
+      const data = await monitor(token, job, progress => updateTurn(id, {
+        ...turn, stage: progress.stage, jobId: job.id, preview: progress.draft
+      }));
+      const savedId = data.session_id;
       if (!savedId) throw new Error("The server didn't return a chat ID. Check your history before retrying.");
       const completed: ChatTurn = {
         ...turn,
         phase: "ready",
         messages: [...turn.messages, {
-          id: nextTempMessageId("assistant"),
+          id: data.message_id ?? nextTempMessageId("assistant"),
           role: "assistant",
           content: cleanAssistantText(data.reply) || data.reply,
           agent: data.agent,
@@ -413,7 +429,75 @@ export default function ChatPage({ visible = true }: { visible?: boolean }) {
       } else {
         updateTurn(id, { ...turn, phase: "failed", messages, draft: prompt, error: message });
       }
+    } finally {
+      if (jobId) rememberJob(jobKey, jobId, false);
     }
+  }
+
+  const tracking = useRef(new Set<string>());
+  useEffect(() => {
+    if (!token || !user) return;
+    for (const key of pendingJobs(jobKey).reverse()) {
+      if (tracking.current.has(key)) continue;
+      tracking.current.add(key);
+      void (async () => {
+        const job = await jobRequest(token, key);
+        const {message, session_id, agent} = job.request;
+        const id = session_id || "local-" + key;
+        if (job.result?.session_id) {
+          rememberJob(jobKey, key, false);
+          if (!activeRef.current) void selectConversation(job.result.session_id);
+          void loadConversations();
+          return;
+        }
+        let history: ChatMessage[] = [];
+        if (session_id) {
+          const res = await apiFetch("/api/conversations/" + session_id + "/messages", {headers: authHeaders(token)});
+          if (!res.ok) throw new Error("Could not recover chat history.");
+          history = await res.json();
+          const latest = await jobRequest(token, key);
+          if (latest.result) {
+            rememberJob(jobKey, key, false);
+            if (!activeRef.current || activeRef.current === id) void loadMessages(id);
+            if (!activeRef.current) { activeRef.current = id; setActiveSessionId(id); }
+            return;
+          }
+        }
+        const turn: ChatTurn = { title: message.slice(0,60), phase: "pending", agent: agent || "",
+          messages: [...history, {id: nextTempMessageId("user"), role: "user", content: message, agent: null, created_at: new Date().toISOString()}] };
+        if (!activeRef.current || activeRef.current === id) {
+          messagesAbortRef.current?.abort();
+          setHistoryBusy(false);
+          activeRef.current = id;
+          setActiveSessionId(id);
+          setAgent(turn.agent);
+          setMessages(turn.messages);
+        }
+        await track(id, turn, job);
+      })().catch(err => {
+        rememberJob(jobKey, key, false);
+        setError(err.message);
+      });
+    }
+  }, [jobKey, !!token]);
+
+  useEffect(() => {
+    const session = new URLSearchParams(location.search).get("session");
+    if (visible && session && /^[a-f0-9-]{36}$/.test(session)) {
+      shouldAutoScrollRef.current = true;
+      if (session === activeRef.current && !turns[session]) void loadMessages(session);
+      else void selectConversation(session);
+    }
+  }, [visible, location.key]);
+
+  async function rate(m: ChatMessage, vote: string) {
+    const rating = m.metadata?.rating === vote ? "clear" : vote;
+    try {
+      const res = await apiFetch("/api/chat/messages/" + m.id + "/feedback?rating=" + rating,
+        {method:"PATCH", headers:authHeaders(token)});
+      if (!res.ok) throw new Error("Could not save feedback.");
+      setMessages(items => items.map(item => item.id === m.id ? {...item, metadata:{...item.metadata, rating:rating === "clear" ? "" : rating}} : item));
+    } catch { setError("Could not save feedback."); }
   }
 
   async function onInvoiceImported(
@@ -579,12 +663,12 @@ export default function ChatPage({ visible = true }: { visible?: boolean }) {
           </div>}
           {historyBusy && <p className="muted" role="status">Loading conversation…</p>}
           {historyError && activeSessionId && <button className="btn-secondary" onClick={() => void selectConversation(activeSessionId)}>Try again</button>}
-          {messages.map((m) => {
+          {messages.map((m, i) => {
             const importedInvoice = m.role === "user" ? readImportedInvoice(m.metadata) : null;
             const invoiceWarnings = importedInvoice ? parseInvoiceWarnings(m.metadata?.warnings) : [];
             const importedCsv = m.role === "user" ? readTransactionCsvAttachment(m.metadata) : null;
             return (
-              <div key={m.id} className={`bubble-row ${m.role}`}>
+              <div id={m.id} key={m.id} className={`bubble-row ${m.role}`}>
                 <div className={`bubble ${m.role} ${importedCsv || importedInvoice ? "attachment" : ""}`}>
                   {m.role === "assistant" && m.agent && (
                     <span className="agent-badge">{m.agent.replace(/_/g, " ")}</span>
@@ -755,8 +839,20 @@ export default function ChatPage({ visible = true }: { visible?: boolean }) {
                   {!importedCsv && !importedInvoice && <p>{m.content}</p>}
                   {(m.role === "assistant" || importedInvoice) && m.metadata?.invoice_payload && <InvoiceExportActions metadata={m.metadata} />}
                   {m.role === "assistant" && m.metadata && (
-                    <MessageMetadata metadata={m.metadata} />
+                    <><SpendingChart metadata={m.metadata}/><MessageMetadata metadata={m.metadata} /></>
                   )}
+                  {!importedCsv && !importedInvoice && <div className="reply-actions">
+                    {m.role === "user" ? <button disabled={busy} onClick={() => {setInput(m.content); composerRef.current?.focus();}}>Edit & resend</button> :
+                      <>
+                        {["up","down"].map(v => <button key={v} aria-pressed={m.metadata?.rating === v} onClick={() => void rate(m,v)}>{v === "up" ? "Helpful" : "Needs work"}</button>)}
+                        {messages[i-1]?.role === "user" && !messages[i-1]?.metadata?.source &&
+                          <button disabled={busy} onClick={() => void send(messages[i-1].content, m.agent ?? "")}>Regenerate</button>}
+                        {i === messages.length-1 && m.metadata?.period_start &&
+                          ["transaction_aggregate", "transaction_aggregate_no_match", "deterministic_spending_report"].includes(m.metadata.source) &&
+                          ["Last month", "Break it down", "In total"].map(q =>
+                          <button disabled={busy} key={q} onClick={() => void send(q, "budget_planner")}>{q}</button>)}
+                      </>}
+                  </div>}
                 </div>
               </div>
             );
@@ -764,10 +860,10 @@ export default function ChatPage({ visible = true }: { visible?: boolean }) {
 
           {loading && (
             <div className="bubble-row assistant">
-              <div className="bubble assistant typing" role="status" aria-label="Preparing reply">
-                <span />
-                <span />
-                <span />
+              <div className="bubble assistant" role="status">
+                <strong>{pending?.stage || "Sending…"}</strong>
+                {pending?.preview && <details><summary>Unverified draft</summary><p>{pending.preview}</p></details>}
+                {pending?.jobId && <button className="stop-reply" onClick={() => token && void jobRequest(token, pending.jobId, undefined, true).catch(() => setError("Could not stop reply."))}>Stop</button>}
               </div>
             </div>
           )}
@@ -842,4 +938,17 @@ export default function ChatPage({ visible = true }: { visible?: boolean }) {
       )}
     </div>
   );
+}
+
+function SpendingChart({metadata}: {metadata: Record<string,string>}) {
+  if (!metadata.chart) return null;
+  let rows: [string,string,string][];
+  try { rows = JSON.parse(metadata.chart); } catch { return null; }
+  if (!Array.isArray(rows) || rows.length < 2 || !rows.every(r => Array.isArray(r) && Number.isFinite(+r[2]))) return null;
+  return <details className="spend-chart" open><summary>Spending by category</summary>
+    {rows.map(([code, name, amount],i) => <div key={i}>
+      <span>{name} · {code} {amount}</span>
+      <progress value={+amount} max={Math.max(...rows.filter(r => r[0] === code).map(r => +r[2]),1)}/>
+    </div>)}
+  </details>;
 }
