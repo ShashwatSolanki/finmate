@@ -15,13 +15,15 @@ Multi-agent personal finance assistant: **FastAPI + PostgreSQL** backend, **Reac
 
 - **Auth** — register/login with bcrypt + JWT, email verification, password reset, Google OAuth, and automatic access-token refresh
 - **Onboarding** — income, goals, risk, location stored as retrievable memory
-- **Transactions** — CRUD, monthly summaries, flexible bank/export CSV import with an in-chat preview
-- **Chat** — routes to Budget Planner, Investment Analyser, or Invoice Generator
-- **Budget** — recent, calendar-month and all-time spending by currency, with receipt context and optional expense confirmation
+- **Dashboard** — monthly income, expenses, cash flow, spending breakdowns, upcoming bills, unusual payments and net worth from entered balances
+- **Transactions** — add, edit, search, filter and delete entries. Preview bank statements from text PDFs or import a CSV
+- **Chat** — queue, stop or resume replies, rate answers and ask follow-ups by date or category
+- **Budgets & goals** — track category limits, estimate savings dates and manage recurring bills by currency
+- **Receipts** — find uploaded invoices, open the original chat and choose whether to save an expense
 - **Investment** — ticker/company detection, Yahoo Finance data, portfolio grounding, risk-based allocation
 - **Invoice** — chat-created drafts with PDF/CSV exports; PDF/image/invoice-CSV parsing; editable Invoice Studio; saved upload context for follow-up questions; receipt total/tax reconciliation warnings
 - **Memory (RAG)** — PostgreSQL + sentence-transformer similarity search (not Chroma/pgvector)
-- **UI** — login/register, chat with background replies and failed draft recovery, conversation sidebar, settings, invoice workflows
+- **UI** — dark mode, searchable conversations, pinned chats, finance pages and [Invoice Studio](docs/frontend.md#5-settings)
 - **Chat import/export** — invoice/document and CSV import plus transaction/conversation export
 
 ## Architecture

@@ -13,6 +13,11 @@ The application is organized around authenticated pages and reusable chat/invoic
 | `/login` | Sign in |
 | `/register` | Create an account |
 | `/chat` | Main assistant and conversation interface |
+| `/dashboard` | Select a month and currency to review cash flow, spending and unusual expenses |
+| `/transactions` | Search, add, edit and delete entries or review a bank statement PDF |
+| `/plans` | Category budgets, monthly bills, savings goals, assets and liabilities |
+| `/receipts` | Search saved invoice attachments and return to the original chat |
+| `/portfolio` | Manage holdings and prices |
 | `/settings` | Financial profile, imports, portfolio and Invoice Studio |
 
 ## 3. Important components
@@ -40,7 +45,17 @@ The chat interface is responsible for:
 
 The backend response contains machine-readable agent tags and a JSON metadata tail. The API strips those protocol lines while preserving paragraphs, headings, and one-row-per-line portfolio output. Conversation history is ordered deterministically; existing rows with identical timestamps are displayed with the user turn first.
 
-A prompt appears in **Recent chats** as soon as it is sent. Switch chats or open Settings while it runs. The sidebar shows **Replying…** and then **Reply ready** for a background response. Open a failed turn to recover the draft. Pending turns live in memory in the current tab. A refresh or sign-out clears that temporary state. The server saves both messages together when the reply succeeds.
+A prompt appears in **Recent chats** as soon as it is sent. Switch chats or open another page while it runs. A reply moves from **Replying…** to **Reply ready**. After the server accepts a prompt, the tab stores its job ID and can reconnect on refresh. Refreshing before acceptance or restarting the backend can interrupt recovery. Check history before resending. Stop returns the prompt to the composer if the server has not saved the reply yet.
+
+**Edit & resend** copies a prompt into the composer. **Regenerate** submits another turn and preserves history. Rate an answer with **Helpful** or **Needs work**. The optional draft preview may change during validation. Search matches chat titles and message text. Pins are local to this browser and account. Switch themes in the sidebar.
+
+### Reading financial figures
+
+Dashboard values use the selected currency. Net worth uses current manually entered assets minus liabilities and excludes portfolio holdings. The savings score runs from zero at break-even to 100 at a 20% savings rate. It requires both recorded income and expenses. Unusual expenses exceed twice the earlier category median, based on at least three debits before the selected month.
+
+Budget limits match category names ignoring case and apply across the inclusive date range. Edit older budgets to confirm their currency. Goal forecasts assume fixed monthly deposits without interest. Monthly bills keep the original day where possible and use the last day of shorter months. Bills do not automatically create payments.
+
+For a bank statement, open **Transactions → Review a bank statement PDF**. Choose the currency, review the extracted dates and signed values, and select **Import reviewed rows**. Use CSV for scanned statements or layouts without reliable debit and credit indicators. For a receipt or invoice, use the chat attachment menu instead.
 
 ## 5. Settings
 

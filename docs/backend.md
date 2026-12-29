@@ -188,7 +188,28 @@ GET /api/agents
 
 ```text
 POST /api/chat/message
+POST /api/chat/jobs
+GET /api/chat/jobs/{id}
+DELETE /api/chat/jobs/{id}
+PATCH /api/chat/messages/{id}/feedback?rating=up|down|clear
 ```
+
+The queue runs in one API process with a single worker. Use one server worker for this configuration. Each account can have four active jobs, with one per existing conversation and 24 across the service. Completed jobs become unavailable after 15 minutes or earlier under cache pressure. Server restarts clear pending jobs. Successful turns persist in the database. Job status contains the prompt and may contain provisional text, so it is restricted to the owner. Model generation checks cancellation between tokens. The final database commit checks cancellation under a lock.
+
+### Finance workspace
+
+```text
+PUT, DELETE /api/transactions/{id}
+GET, POST /api/finance/plans
+PUT, DELETE /api/finance/plans/{id}
+GET /api/finance/receipts
+GET /api/finance/search?q=...
+POST /api/finance/statement?currency=INR
+```
+
+Startup creates `financial_plans` and adds a nullable `budgets.currency` for existing installations. Legacy limits require a currency before tracking. Updating a linked expense changes its receipt metadata. Deleting the expense releases the link and retains the attachment.
+
+Statement preview accepts multipart field `file` up to 12 MiB, 40 PDF pages and 2,000 recognized rows. It uses text and tables, skips ambiguous entries and returns editable CSV without writing transactions. Confirmed rows go through the existing CSV importer and its duplicate checks.
 
 ### Conversations
 
