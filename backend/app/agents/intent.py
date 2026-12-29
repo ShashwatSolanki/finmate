@@ -15,7 +15,8 @@ from app.ml.embeddings import encode_texts
 _BUDGET = re.compile(
     r"\b(budget|spend|spending|expense|expenses|save money|cut cost|monthly|category|"
     r"overspend|saving|savings|groceries|rent|utilities|bills|income|outgoings|budgeting|food delivery|takeout|"
-    r"transaction|transactions|spent|spending habits)\b",
+    r"transaction|transactions|spent|spending habits|save more|can i afford|takeaway|cash flow|"
+    r"how much (?:did (?:i|we) save|have (?:i|we) saved))\b",
     re.I,
 )
 _INVOICE = re.compile(

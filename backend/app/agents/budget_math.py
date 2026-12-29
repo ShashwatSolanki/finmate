@@ -1,8 +1,26 @@
 """Arithmetic for amounts explicitly supplied in the current turn."""
 import re
 from decimal import Decimal
+from app.agents.finance_context import _AMOUNT_TOKEN, _CURRENCY_TOKEN, _normalize_currency
 
 _AMOUNT = r"((?:\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})*,\d{3}|\d+)(?:\.\d+)?)(?:\s*(k|m|thousands?|millions?|lakhs?|crores?)\b)?"
+
+
+def goal_gap(message):
+    """Only subtract two unambiguous amounts explicitly given in this turn."""
+    if not re.search(r"\b(?:left|remaining|more (?:do i )?need|shortfall|gap)\b", message, re.I):
+        return None
+    target = _parse_labeled_amount(message, "target|goal")
+    saved = _parse_labeled_amount(message, "saved|set aside")
+    if target is None or saved is None or len(re.findall(_AMOUNT_TOKEN, message, re.I)) != 2:
+        return None
+    codes = {_normalize_currency(m) for m in re.findall(rf"(?<![a-z]){_CURRENCY_TOKEN}(?![a-z])", message, re.I)}
+    if len(codes) > 1:
+        return "The target and savings use different currencies. What are both amounts in the same currency?"
+    unit = next(iter(codes)) + " " if codes else ""
+    if saved >= target:
+        return f"You've reached your goal of {unit}{target:,.2f}."
+    return f"You have {unit}{target-saved:,.2f} left to save toward your goal of {unit}{target:,.2f}."
 
 
 def _parse_labeled_amount(message: str, labels: str) -> Decimal | None:

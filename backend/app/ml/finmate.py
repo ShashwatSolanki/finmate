@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import time
+from itertools import combinations
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock
@@ -483,6 +484,25 @@ def finalize_llm_reply(reply: str) -> str:
     return ensure_budget_invoice_llm_reply_shape(reply)
 
 
+def _tool_tokens(tokenizer, prompt_tokens, multiple):
+    """Restrict decoding to read-only tool names or an explicit abstention."""
+    tools = ("goals", "bills", "limits", "worth")
+    choices = [*tools, "none"]
+    if multiple:
+        choices = [json.dumps(group, separators=(",", ":"))
+                   for count in range(len(tools)+1) for group in combinations(tools, count)]
+    paths = {}
+    for choice in choices:
+        ids = tokenizer.encode(choice, add_special_tokens=False)
+        for index, token in enumerate([*ids, tokenizer.eos_token_id]):
+            paths.setdefault(tuple(ids[:index]), set()).add(token)
+
+    def allowed(batch, sequence):
+        prefix = tuple(sequence[prompt_tokens:].tolist())
+        return list(paths.get(prefix, {tokenizer.eos_token_id}))
+    return allowed
+
+
 def generate(
     user_message: str,
     *,
@@ -512,7 +532,9 @@ def generate(
 
     prompt_prepare_started = time.perf_counter()
     system_text = SYSTEM + (system_extra or "")
-    if selector:
+    if selector and system_extra:
+        system_text = system_extra
+    elif selector:
         system_text = ("Choose one read-only tool for this request. Return just one word. "
                        "bills for upcoming recurring payments, goals for savings goal progress, "
                        "limits for category budget usage, worth for assets minus debts, none if unclear.")
@@ -546,10 +568,13 @@ def generate(
 
     from app.generation import generation_options
     generation_started = time.perf_counter()
+    options = generation_options(tokenizer, selector=selector)
+    if selector:
+        options["prefix_allowed_tokens_fn"] = _tool_tokens(tokenizer, prompt_tokens, bool(system_extra))
     with torch.no_grad():
         outputs = model.generate(
             **inputs,
-            **generation_options(tokenizer, selector=selector),
+            **options,
             max_new_tokens=min(
                 max_new_tokens if max_new_tokens is not None else settings.finmate_max_new_tokens,
                 512,

@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+import re
+
+
+def answer_prose(text: str) -> str:
+    """Remove protocol sections from both the live preview and budget answer."""
+    return re.split(r"\{|^\s*(?:\[notes\]|\[tools[^\]]*\]|tools[ _]needed\s*[:=]|"
+                    r"additional tools:|tool_name\s*=)", text, maxsplit=1, flags=re.I | re.M)[0].strip()
+
 _OBSERVATION_MARKERS = (
     "\n\n[Verified specialist observations]",
     "\n\nPrior verified specialist observations.",

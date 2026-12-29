@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+import re
 from uuid import UUID
 
 from sqlalchemy.orm import Session
 
 from app.agents import budget_planner, invoice_generator, investment_analyser
-from app.agents.account_tools import account_answer
+from app.agents.account_tools import account_answer, check_amounts
+from app.agents.budget_math import goal_gap
 from app.agents.confidence import calculate_confidence
 from app.agents.agentic_orchestrator import run_agentic_turn
 from app.agents.intent import classify_agent, has_explicit_domain_signal
@@ -65,6 +67,14 @@ def run_turn(
         return result
 
     if chosen in (None, AgentName.BUDGET_PLANNER):
+        if re.fullmatch(r"\s*(?:should|can|could) i (?:increase|reduce|lower|raise|change|decrease) (?:it|this|that)[?.! ]*", user_message, re.I):
+            return _finalize(AgentResult(AgentName.BUDGET_PLANNER,
+                "Which amount are you thinking of changing, and what are you hoping to achieve?",
+                metadata={"source":"account_clarification"}))
+        gap = goal_gap(user_message)
+        if gap:
+            return _finalize(AgentResult(AgentName.BUDGET_PLANNER, gap,
+                metadata={"source":"exact_arithmetic", "numeric_task":"goal_gap"}))
         account = account_answer(db, user_id, user_message)
         if account:
             return _finalize(account)
@@ -118,6 +128,13 @@ def run_turn(
             else:
                 prompt = _compose_llm_user_message(user_message, rag_context)
                 reply = finmate.finalize_llm_reply(finmate.generate(prompt, current_request=user_message))
+                try:
+                    check_amounts(reply.partition("{")[0], prompt)
+                except ValueError as exc:
+                    return _finalize(AgentResult(AgentName.BUDGET_PLANNER,
+                        "I couldn't verify that answer. Which transaction, goal or budget should I check?",
+                        metadata={"source":"account_clarification", "fallback_detail":str(exc),
+                                  "fallback_reason":"validation"}))
                 route = finmate.route_key_from_reply(reply)
                 agent_enum = _ROUTE_TO_AGENT.get(route, AgentName.BUDGET_PLANNER)
                 steps = finmate.extract_planned_steps(reply)
@@ -132,6 +149,8 @@ def run_turn(
                         metadata=meta,
                     )
                 )
+        except InterruptedError:
+            raise
         except Exception as e:
             logger.exception("FinMate LLM failed; falling back to rule-based agents: %s", e)
 

@@ -7,7 +7,7 @@ from app.agents.text_utils import strip_specialist_observations
 
 _DATE = r"(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[/-]\d{1,2}[/-]\d{4}|\d{1,2} [a-z]{3,9} \d{4}|[a-z]{3,9} \d{1,2},? \d{4})"
 _RANGE = re.compile(rf"\b(?:from |between )?({_DATE})\s*(?:to|through|until|and|–| - )\s*({_DATE})\b", re.I)
-_RELATIVE = re.compile(r"\b(?:today|yesterday|(?:this|last|previous|current|past) (?:week|month|year)|(?:past|last|previous) \d{1,5} (?:day|week)s?|all[- ]time)\b", re.I)
+_RELATIVE = re.compile(r"\b(?:today|yesterday|(?:this|last|prior|previous|current|past) (?:week|month|year)|(?:past|last|previous) \d{1,5} (?:day|week|month)s?|all[- ]time)\b", re.I)
 
 
 class InvalidPeriod(ValueError):
@@ -34,15 +34,24 @@ def _specific_period(text: str, today: date) -> tuple[date, date, str] | None:
         start, end = map(parse_day, span.groups())
         if end < start:
             raise InvalidPeriod("The start date comes after the end date. Which dates should I use?")
-        return start, end, f"{start.isoformat()} to {end.isoformat()}"
-    day = re.search(rf"\b(?:on|since|from)\s+({_DATE})\b", text)
+        return start, end, start.isoformat() if start == end else f"{start.isoformat()} to {end.isoformat()}"
+    day = re.search(rf"\b(?:(?:on|since|from)\s+)?({_DATE})\b", text)
     if day:
         start = parse_day(day[1])
-        if day[0].startswith("on "):
+        if not day[0].startswith(("from ", "since ")):
             return start, start, start.isoformat()
         if start > today:
             raise InvalidPeriod("Please choose a start date on or before today.")
         return start, today, f"{start.isoformat()} to {today.isoformat()}"
+    months = re.search(r"\b(?:past|previous|last)\s+(\d+)\s+months?\b", text)
+    if months:
+        if len(months[1]) > 4 or not 1 <= int(months[1]) <= 1200:
+            raise InvalidPeriod("Please choose a period between one and 1,200 months.")
+        count = int(months[1])
+        year, index = divmod(today.year*12 + today.month-1 - count, 12)
+        start = date(year, index+1, 1)
+        end = today.replace(day=1) - timedelta(days=1)
+        return start, end, f"last {count} complete calendar " + ("month" if count == 1 else "months")
     days = re.search(r"\b(?:past|previous|last)\s+(\d+)\s+(days?|weeks?)\b", text)
     if days:
         if len(days[1]) > 5:
@@ -54,15 +63,17 @@ def _specific_period(text: str, today: date) -> tuple[date, date, str] | None:
     if re.search(r"\byesterday\b", text):
         yesterday = today - timedelta(days=1)
         return yesterday, yesterday, "yesterday"
-    if re.search(r"\b(?:last|previous|this|current) week\b", text):
+    if re.search(r"\b(?:last|prior|previous|this|current) week\b", text):
         monday = today - timedelta(days=today.weekday())
-        if re.search(r"\b(?:last|previous) week\b", text):
+        if re.search(r"\b(?:last|prior|previous) week\b", text):
             return monday - timedelta(days=7), monday - timedelta(days=1), "last week"
         return monday, today, "this week"
     if re.search(r"\bpast week\b", text):
         return today - timedelta(days=6), today, "last 7 days"
-    if re.search(r"\b(?:last|previous|this|current) year\b", text):
-        if re.search(r"\b(?:last|previous) year\b", text):
+    if re.search(r"\bpast year\b", text):
+        return today - timedelta(days=364), today, "last 365 days"
+    if re.search(r"\b(?:last|prior|previous|this|current) year\b", text):
+        if re.search(r"\b(?:last|prior|previous) year\b", text):
             return date(today.year-1, 1, 1), date(today.year-1, 12, 31), "last year"
         return date(today.year, 1, 1), today, "this year"
     if re.search(r"\btoday\b", text) and not _CURRENT_MONTH.search(text):
@@ -103,7 +114,7 @@ _NAMED_MONTH = re.compile(
 
 
 def _expense_window(message: str, today: date) -> tuple[date, date, str]:
-    """Resolve an explicit calendar-month request or default to exactly 30 dates."""
+    """Resolve an inclusive date or period, defaulting to the last 30 dates."""
     text = message.casefold()
     specific = _specific_period(text, today)
     if specific:

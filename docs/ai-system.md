@@ -10,6 +10,10 @@ The assistant resolves short follow-ups against the latest assistant message in 
 
 The server looks up recorded amounts, budgets, goals, bills and entered balances for the authenticated account. For a small set of ambiguous account questions the model can select a read-only lookup from a fixed list. An unknown choice prompts clarification. The model cannot choose an account or supply a database query.
 
+For personal coaching, constrained decoding allows the model to request a combination of goals, bills, limits and net worth. Explicit requests still trigger the relevant reads when the selector abstains or fails. The planner sends at most three entries per selected source for context. It calculates the full same-currency goal scenario independently, subtracting month-to-date debits and planned contributions from stated monthly income. Contributions are capped at each goal's remaining amount. Scheduled bills may already be recorded, so they are never subtracted again automatically.
+
+“How much have I saved this month?” uses net recorded cash flow, with credits and debits required in each currency. Transfers can distort this estimate. Direct spending totals and explicit goal subtraction bypass generation. The budget agent separates date parsing, intent detection, ledger queries, account tools and arithmetic into `periods.py`, `spending_intent.py`, `spending_records.py`, `account_tools.py` and `budget_math.py`.
+
 Budget coaching uses relevant saved plans and checks the generated text for unsupported monetary amounts and missed constraints. These checks are heuristic. A rejected answer can fall back to targeted guidance. Response details include the source, prompt version and processing time. Model-backed responses include the base model and adapter file timestamp where available. Feedback is stored with the answer and is never automatically used for training.
 
 ## 2. Base model
