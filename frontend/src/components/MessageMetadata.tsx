@@ -18,7 +18,7 @@ type Props = {
 };
 
 export default function MessageMetadata({ metadata }: Props) {
-  const entries = Object.entries(metadata).filter(([key, value]) => value !== "" && key !== "invoice_payload" && key !== "invoice_actions");
+  const entries = Object.entries(metadata).filter(([key, value]) => value !== "" && key !== "invoice_payload" && !["invoice_actions","rating","chart"].includes(key));
 
   if (entries.length === 0) return null;
 
