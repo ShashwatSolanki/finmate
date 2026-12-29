@@ -12,11 +12,25 @@ Run these commands from the repository root with an existing local Qwen base mod
 python training/scripts/tune_coaching.py --mode sft --output checkpoints/coaching-sft
 python training/scripts/tune_coaching.py --mode dpo --adapter checkpoints/coaching-sft --output checkpoints/coaching-dpo
 python research/evaluation/compare_local.py /path/to/llama-completion /path/to/model.gguf --output local-results.jsonl
+python research/evaluation/conversation_quality.py --output baseline.jsonl
+python training/scripts/tune_coaching.py --mode dpo --output checkpoints/direct-dpo
+python research/evaluation/conversation_quality.py --adapter checkpoints/direct-dpo --output candidate.jsonl
 ```
 
 The coaching dataset contains 12 synthetic pairs, including ambiguous requests and Hindi-English follow-ups. The trainer updates LoRA weights in the last two transformer layers by default. Supervised tuning learns from preferred answers. Direct preference optimization uses the starting adapter's log probabilities as a fixed reference. Use `--limit 2` for a short run. Evaluate candidates on held-out prompts before replacing an adapter.
 
 The separate llama.cpp script measures wall time including startup for six synthetic prompts and saves the answers for review. Its pattern matches are a basic check only. In the local Qwen2.5 3B Instruct Q4_K_M trial, five responses matched. The receipt answer failed to distinguish total spending from an individual upload. This result does not establish a quality improvement over the deployed model.
+
+### Direct adapter comparison
+
+Ten separate prompts check period follow-ups, Hinglish, ambiguity, receipts, currencies, coaching, loan terminology, missing inputs and goal subtraction. These tests call generation directly, bypassing the app's context resolver, data tools and validation. Each run used up to 100 new tokens per prompt on the same local machine.
+
+| Adapter | Relevance proxy | Usefulness proxy | Median generation time |
+| --- | ---: | ---: | ---: |
+| Bundled 1.5B LoRA | 3/10 | 2/10 | 20.59 s |
+| Direct DPO on 12 synthetic pairs | 4/10 | 3/10 | 21.10 s |
+
+Relevance requires at least one expected pattern and no forbidden pattern. Usefulness requires all expected patterns and no forbidden pattern. The candidate gained one pass on variable income. It still failed both period questions, ambiguity, missing income, receipt handling, currency separation and goal arithmetic. The bundled adapter remains active. Human scores are blank. For manual review, hide model identifiers and rate relevance and usefulness from 1 to 5, checking facts, constraints and the practicality of each next step.
 
 ## 1. Purpose
 
