@@ -16,6 +16,8 @@ For personal coaching, constrained decoding allows the model to request a combin
 
 Budget coaching uses relevant saved plans and checks the generated text for unsupported monetary amounts and missed constraints. These checks are heuristic. A rejected answer can fall back to targeted guidance. Response details include the source, prompt version and processing time. Model-backed responses include the base model and adapter file timestamp where available. Feedback is stored with the answer and is never automatically used for training.
 
+The chat shows the verified monthly savings calculation while the model prepares advice. Only validated advice is appended. Other model answers can stream provisional drafts. Relative day and week counts are rolling and include today. A request for the last three months covers three complete calendar months.
+
 ## 2. Base model
 
 The runtime adapter is based on:

@@ -23,6 +23,7 @@ from app.agents.types import AgentName, AgentResult
 from app.agents.text_utils import answer_prose
 from app.config import settings
 from app.db.models import Transaction
+from app.generation import preview_verified_summary
 from app.ml.finmate import generate, llm_available
 from app.services.spending_insights import category_delta_vs_prior_month
 
@@ -828,6 +829,8 @@ def run(
                 personal = personalized_summary(db, user_id, income, income_currency, today)
                 if personal:
                     data_summary += "\nVerified month-to-date scenario\n" + personal
+                    if enabled:
+                        preview_verified_summary(personal)
     if enabled:
         # End with the question, as in the training examples. Keep behavioral
         # instructions separate from facts and the current user's own words.

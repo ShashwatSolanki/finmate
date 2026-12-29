@@ -16,6 +16,7 @@ class Job:
     id: UUID = field(default_factory=uuid4)
     stage: str = "Queued"
     draft: str = ""
+    verified_summary: str = ""
     result: object = None
     error: str = ""
     finished: float = 0
@@ -39,6 +40,15 @@ def checkpoint(stage):
         job.draft = ""
 
 
+def preview_verified_summary(summary):
+    """Keep the calculated scenario visible while the model works on its advice."""
+    job = current_job.get()
+    if job:
+        checkpoint("Preparing a recommendation")
+        job.verified_summary = summary
+        job.draft = summary
+
+
 def commit_reply(db):
     job = current_job.get()
     if not job:
@@ -56,7 +66,10 @@ def generation_options(tokenizer, *, selector=False):
         return {}
     from transformers import StoppingCriteriaList, TextStreamer
 
-    checkpoint("Choosing account data" if selector else "Writing draft")
+    if job.verified_summary and not selector:
+        preview_verified_summary(job.verified_summary)
+    else:
+        checkpoint("Choosing account data" if selector else "Writing draft")
 
     class Preview(TextStreamer):
         def on_finalized_text(self, text, stream_end=False):
@@ -73,6 +86,6 @@ def generation_options(tokenizer, *, selector=False):
         return job.cancelled.is_set()
 
     options = {"stopping_criteria": StoppingCriteriaList([cancelled])}
-    if not selector:
+    if not selector and not job.verified_summary:
         options["streamer"] = Preview(tokenizer, skip_prompt=True, skip_special_tokens=True)
     return options

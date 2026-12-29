@@ -102,18 +102,24 @@ def test_job_stream_is_owned_and_includes_timings(workspace,monkeypatch):
 
 def test_verified_coaching_and_tool_selection(workspace, monkeypatch):
     client,owner,other,factory = workspace
+    job = Job(owner.id,ChatRequest(message="How can I save more?"))
     client.post("/finance/plans",json=dict(kind="goal",name="Trip",currency="INR",amount="10000",monthly="750"))
     client.post("/transactions",json=dict(amount="-200",currency="INR",category="Food",occurred_on=date.today().isoformat()))
     def generate(prompt, **options):
         if options.get("selector"):
             return '["limits","goals"]'
         assert "Trip" in prompt and "4,050.00" in prompt
+        assert "4,050.00" in job.draft
         return "Check the next bill before making the transfer to your savings goal.\n[Notes]\nTools needed: list_transactions"
     monkeypatch.setattr(settings,"finmate_use_llm",True)
     monkeypatch.setattr(budget_planner,"llm_available",lambda:True)
     monkeypatch.setattr(budget_planner,"generate",generate)
     with factory() as db:
-        result = budget_planner.run(owner.id,"How can I save more?",db,"Monthly income: INR 5000")
+        token = current_job.set(job)
+        try:
+            result = budget_planner.run(owner.id,job.request.message,db,"Monthly income: INR 5000")
+        finally:
+            current_job.reset(token)
         assert "4,050.00" in result.reply and result.metadata["source"] == "llm_with_db_context"
         assert "[Notes]" not in result.reply and "Tools needed:" not in result.reply
         assert result.metadata["selection"] == "model" and "limits" in result.metadata["tools"]
