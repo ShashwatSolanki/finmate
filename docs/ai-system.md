@@ -79,10 +79,11 @@ Training-related material lives under:
 training/
 ├── data/
 ├── scripts/
+├── retrain/
 └── colab/
 ```
 
-The training pipeline prepares instruction-style JSONL data and the QLoRA notebook is used for supervised fine-tuning.
+The [full retraining kit](../training/retrain/README.md) rebuilds the 28,100-row training corpus into cleaned and extended splits. The [Colab notebook](../training/colab/FinMate_Retrain.ipynb) trains separate 1.5B and 3B adapters, saves progress in Drive and evaluates the original adapter alongside both candidates. The existing adapter stays active until explicitly replaced.
 
 The runtime documentation intentionally does not duplicate the complete training notebook. Training implementation details belong with the training assets.
 

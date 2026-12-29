@@ -180,7 +180,7 @@ The README is the single entry point. Detailed technical material is organized b
 
 ## Training
 
-Training assets live under `training/`. The detailed notebooks and scripts remain with those assets rather than being duplicated in runtime documentation.
+For full-dataset retraining, follow the [training kit guide](training/retrain/README.md). Build the bundle with `python training/retrain/prepare.py` and open the [Colab notebook](training/colab/FinMate_Retrain.ipynb). It trains separate 1.5B and 3B adapters, resumes interrupted runs and compares candidates against the existing 1.5B adapter.
 
 ## Important implementation notes
 
