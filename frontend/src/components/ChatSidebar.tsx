@@ -1,6 +1,7 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
-import { ArrowLeftRight, Check, ChartNoAxesCombined, FileText, LogOut, MessageSquare, Pencil, Plus, Search, Settings, Trash2, X } from "lucide-react";
+import { apiFetch, authHeaders, readStoredAuthValue, writeStoredAuthValue } from "../lib/api";
+import { Pin, Moon, Sun, LayoutDashboard, Target, Receipt, ArrowLeftRight, Check, ChartNoAxesCombined, FileText, LogOut, MessageSquare, Pencil, Plus, Search, Settings, Trash2, X } from "lucide-react";
 import Brand from "./Brand";
 import type { ChatTurn } from "../lib/chatTurns";
 import { useAuth } from "../lib/auth";
@@ -26,9 +27,29 @@ export default function ChatSidebar({
   onClose,
   importing,
 }: Props) {
-  const { logout, user } = useAuth();
+  const { logout, user, token } = useAuth();
   const [query, setQuery] = useState("");
-  const visible = conversations.filter((c) => c.title.toLowerCase().includes(query.trim().toLowerCase()));
+  const [matches, setMatches] = useState<string[]>([]);
+  const [dark, setDark] = useState(document.documentElement.dataset.theme === "dark");
+  const pinKey = "finmate.pins." + user?.id;
+  const [pins, setPins] = useState(() => (readStoredAuthValue(pinKey) || "").split(",").filter(Boolean));
+  useEffect(() => {
+    setPins((readStoredAuthValue(pinKey) || "").split(",").filter(Boolean));
+  }, [pinKey]);
+  useEffect(() => {
+    setMatches([]);
+    if (query.trim().length < 2) return;
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      try {
+        const res = await apiFetch("/api/finance/search?q=" + encodeURIComponent(query.trim()), {headers:authHeaders(token), signal:controller.signal});
+        if (res.ok && !controller.signal.aborted) setMatches(await res.json());
+      } catch { /* Local title search remains available. */ }
+    },300);
+    return () => { clearTimeout(timer); controller.abort(); };
+  },[query, token]);
+  const visible = conversations.filter(c => matches.includes(c.id) || c.title.toLowerCase().includes(query.trim().toLowerCase()))
+    .sort((a,b) => Number(pins.includes(b.id)) - Number(pins.includes(a.id)));
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState("");
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -66,8 +87,11 @@ export default function ChatSidebar({
           <Plus/> New chat
         </button>
         <nav className="tools" aria-label="Finance tools">
-          <Link to="/settings#transactions"><ArrowLeftRight/>Transactions</Link>
-          <Link to="/settings#portfolio"><ChartNoAxesCombined/>Portfolio</Link>
+          <Link to="/dashboard"><LayoutDashboard/>Dashboard</Link>
+          <Link to="/plans"><Target/>Budgets & goals</Link>
+          <Link to="/receipts"><Receipt/>Receipts</Link>
+          <Link to="/transactions"><ArrowLeftRight/>Transactions</Link>
+          <Link to="/portfolio"><ChartNoAxesCombined/>Portfolio</Link>
           <Link to="/settings#invoices"><FileText/>Invoice Studio</Link>
         </nav>
       </div>
@@ -104,13 +128,18 @@ export default function ChatSidebar({
             ) : (
               <>
                 <button type="button" disabled={importing} className="conversation-btn" aria-current={activeId === c.id} onClick={() => onSelect(c.id)}>
-                  <MessageSquare/>
+                  {pins.includes(c.id) ? <Pin/> : <MessageSquare/>}
                   <span>{c.title}
                     {c.phase && <small className={`turn-status ${c.phase}`}>
                       {{ pending: "Replying…", ready: "Reply ready", failed: "Send failed · Review draft" }[c.phase]}
                     </small>}
                   </span>
                 </button>
+                {!c.id.startsWith("local-") && <button className="conversation-rename" aria-label={pins.includes(c.id) ? "Unpin chat" : "Pin chat"} aria-pressed={pins.includes(c.id)} onClick={() => {
+                  const next = pins.includes(c.id) ? pins.filter(id => id !== c.id) : [...pins,c.id];
+                  writeStoredAuthValue(pinKey,next.join(","));
+                  setPins(next);
+                }}><Pin/></button>}
                 <button
                   type="button"
                   disabled={c.phase === "pending" || c.id.startsWith("local-")}
@@ -138,6 +167,12 @@ export default function ChatSidebar({
       </nav>
 
       <div className="sidebar-footer">
+        <button className="sidebar-link" onClick={() => {
+          const theme = dark ? "light" : "dark";
+          writeStoredAuthValue("finmate.theme",theme);
+          document.documentElement.dataset.theme = theme;
+          setDark(!dark);
+        }}>{dark ? <Sun/> : <Moon/>}{dark ? "Light" : "Dark"} mode</button>
         <Link to="/settings" className="sidebar-link">
           <Settings/> Settings
         </Link>

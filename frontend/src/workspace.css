@@ -1,0 +1,64 @@
+:root { --surface:white; }
+.sidebar { overflow-y:auto; }
+.sidebar .tools { grid-template-columns:1fr 1fr; gap:4px; }
+.sidebar .tools a { flex-direction:column; text-align:center; gap:4px; font-size:12px; padding:7px 1px; }
+.sidebar .btn-new-chat { margin:16px 0 10px; }
+.sidebar .conversation-list { min-height:110px; }
+.reply-actions, .finance-tools, .finance header, .finance nav { display:flex; align-items:center; flex-wrap:wrap; gap:10px; }
+.reply-actions { gap:3px; margin-top:8px; }
+.reply-actions button, .stop-reply { font-size:12px; color:var(--primary); padding:5px 8px; border:1px solid var(--border); background:var(--surface); }
+.reply-actions button[aria-pressed=true] { background:var(--deep); color:var(--surface); }
+.stop-reply { margin-left:12px; }
+.spend-chart { margin:14px 0; font-size:14px; }
+.spend-chart div { margin:10px 0; }
+progress { accent-color:var(--primary); height:10px; width:100%; display:block; border:none; border-radius:5px; overflow:hidden; }
+progress::-webkit-progress-bar { background:var(--sage); }
+progress::-webkit-progress-value { background:var(--primary); border-radius:5px; }
+.finance { width:min(1120px,92%); margin:auto; padding:24px 0 80px; display:grid; grid-template-columns:minmax(0,1fr); gap:22px; overflow-wrap:anywhere; }
+.finance nav { padding-bottom:18px; border-bottom:1px solid var(--border); }
+.finance a { display:inline-flex; align-items:center; gap:6px; font-size:14px; }
+.finance nav a { padding:9px 12px; border-radius:10px; }
+.finance nav a.active { color:var(--deep); background:var(--sage); }
+.finance h1 { font:normal clamp(34px,4vw,52px)/1.15 var(--serif); letter-spacing:-.04em; margin-right:auto; }
+.finance h2 { margin:0; font-size:20px; letter-spacing:-.03em; }
+.finance header input,.finance select { width:auto; max-width:100%; }
+.finance label select { width:100%; margin-top:6px; }
+.finance-tools input { flex:1 1 220px; }
+.finance small,.finance p { color:var(--muted); display:block; font-size:14px; }
+.finance [role=alert] { color:var(--red); }
+.finance-grid,.metrics { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:18px; align-items:start; }
+.metrics { grid-template-columns:repeat(4,minmax(0,1fr)); background:#133f34; color:#f4faed; padding:30px; border-radius:20px; }
+.metrics strong,.score { font-size:clamp(19px,2vw,28px); font-weight:550; font-variant-numeric:tabular-nums; letter-spacing:-.04em; }
+.metrics small { color:#bfdbcc; margin-bottom:6px; }
+.metrics section:nth-child(3) strong { color:#dbf2a6; }
+.finance-card { background:var(--surface); border:1px solid var(--border); box-shadow:0 4px 14px #17392605; padding:24px; border-radius:17px; display:grid; gap:12px; min-width:0; }
+.finance-card summary { font-weight:600; }
+.finance-card > * { min-width:0; }
+.finance-card[open] > * + * { margin-top:14px; }
+.record-editor { grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); align-items:end; }
+.record-editor h2,.record-editor > div { grid-column:1/-1; }
+.category-bar { display:grid; grid-template-columns:1fr auto; gap:6px; text-transform:capitalize; }
+.category-bar progress { grid-column:1/-1; }
+.ledger-row { display:grid; grid-template-columns:1fr auto auto; gap:16px; align-items:center; padding:8px 0; }
+.ledger-row+.ledger-row { border-top:1px solid var(--border); }
+.row-actions { display:flex; gap:4px; justify-self:end; color:var(--primary); }
+@media(max-width:860px) {
+  .metrics { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .finance nav { gap:2px; }
+  .finance nav a { padding:7px; font-size:13px; }
+}
+@media(max-width:620px) {
+  .finance-grid { grid-template-columns:1fr; }
+  .ledger-row { grid-template-columns:1fr auto; gap:6px; }
+  .ledger-row div:first-child { grid-column:1/-1; }
+  .finance-card,.metrics { padding:16px; }
+}
+:root[data-theme=dark] {
+  color-scheme:dark; --paper:#101c19; --surface:#192a26; --ink:#e5f2ec; --muted:#afc2b9;
+  --border:#354e44; --primary:#8fdbb7; --deep:#b2ecd4; --sage:#24463a; --red:#ff9b91;
+}
+[data-theme=dark] :is(.chat-main,.chat-header,.auth-page,.settings-main,.settings-shell,.chat-thread) { background:var(--paper); border-color:var(--border); }
+[data-theme=dark] :is(input,select,textarea,.sidebar,.settings-nav,.settings-card,.chat-composer,.starters button,.search,.composer-menu,.bubble.attachment,.btn-secondary,.chat-feedback,.composer-icon-btn,.agent-control,.invoice-actions,.receipt-expense,.csv-attachment,.message-metadata dl) { background:var(--surface); border-color:var(--border); color:var(--ink); }
+[data-theme=dark] :is(.tools a,.sidebar-link,.back-link,.tools svg,.sidebar-link svg,.conversation-btn,.chat-header button,.composer-icon-btn,.message-metadata,.message-metadata summary,.agent-control button,.sidebar-section-label,.composer-menu button,.settings-card label,.settings-card h2) { color:var(--muted); }
+[data-theme=dark] :is(.conversation-item.active,.conversation-item:hover,.tools a:hover,.sidebar-link:hover,.tools a[aria-current],.agent-control button[aria-pressed=true],.bubble.user,.invoice-preview,.chat-feedback:has(.chat-error)) { background:var(--sage); color:var(--ink); }
+[data-theme=dark] :is(.btn-primary,.btn-new-chat) { background:#247659; color:#fff; }

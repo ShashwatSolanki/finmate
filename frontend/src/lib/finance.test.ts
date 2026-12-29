@@ -1,0 +1,30 @@
+import { describe, it, expect } from "vitest";
+import { summary, budgetSpend, nextBill, goalDate, type Tx, type Plan } from "./finance";
+
+const row = (amount:string, date="2026-06-10", currency="INR"):Tx =>
+  ({id:"id", category:"Food", description:"Lunch", occurred_on:date, currency, amount});
+const target:Plan = {kind:"goal", name:"Trip", id:"g", amount:"200", saved:"99.99", monthly:"100", currency:"INR", due_date:null};
+
+describe("Financial calculations",()=>{
+  it("keeps currencies separate and avoids counting goals as balances",()=>{
+    const result=summary([row("-0.10"),row("-0.20"),row("10"),row("100","2026-06-10","USD")],[target],"INR","2026-06");
+    expect(result.net.toString()).toBe("9.7");
+    expect(result.score).toBe(100);
+    expect(result.worth).toBeNull();
+    expect(summary([],[],"INR","2026-06").score).toBeNull();
+  });
+  it("requires three historical expenses before flagging an outlier",()=>{
+    const earlier=[row("-10","2026-05-01"),row("-12","2026-05-02")];
+    expect(summary([...earlier,row("-50")],[],"INR","2026-06").alerts).toHaveLength(0);
+    expect(summary([...earlier,row("-25","2026-05-05"),row("-25")],[],"INR","2026-06").alerts).toHaveLength(1);
+  });
+  it("uses inclusive budget dates, exact categories and only matching debits",()=>{
+    expect(budgetSpend({id:"b",category:"food",currency:"INR",period_start:"2026-06-01",period_end:"2026-06-10",limit_amount:"30"},
+      [row("-10"),row("15"),row("-2","2026-05-20"),row("-6","2026-06-01","USD"),{...row("-25"),category:"Fast food"}]).toNumber()).toBe(10);
+  });
+  it("clamps bill dates and rounds goal months up",()=>{
+    expect(nextBill("2024-01-31","2024-02-03")).toBe("2024-02-29");
+    expect(nextBill("2024-01-31","2024-03-01")).toBe("2024-03-31");
+    expect(goalDate(target,"2026-12-31")).toContain("2027-02-28");
+  });
+});

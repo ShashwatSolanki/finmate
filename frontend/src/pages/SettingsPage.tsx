@@ -21,8 +21,8 @@ const sections = [
 ];
 
 export default function SettingsPage() {
-  const { hash } = useLocation();
-  const view = sections.find(section => "#" + section.id === hash)?.id ?? "profile";
+  const { hash, pathname } = useLocation();
+  const view = pathname === "/portfolio" ? "portfolio" : sections.find(section => "#" + section.id === hash)?.id ?? "profile";
   const { token } = useAuth();
   const [onboardIncome, setOnboardIncome] = useState("");
   const [onboardLocation, setOnboardLocation] = useState("");
@@ -281,7 +281,7 @@ export default function SettingsPage() {
         <h1>Settings</h1>
         <nav className="tools" aria-label="Settings">
           {sections.map(({ id, title, icon: Icon }) =>
-            <Link key={id} to={"#" + id} aria-current={view === id ? "page" : undefined}><Icon/>{title}</Link>)}
+            <Link key={id} to={"/settings#" + id} aria-current={view === id ? "page" : undefined}><Icon/>{title}</Link>)}
         </nav>
       </aside>
       <main className="settings-content">

@@ -5,6 +5,7 @@ import ChatPage from "./pages/ChatPage";
 import ForgotPasswordPage from "./pages/ForgotPasswordPage";
 import LoginPage from "./pages/LoginPage";
 import RegisterPage from "./pages/RegisterPage";
+import FinancePage from "./pages/FinancePage";
 import SettingsPage from "./pages/SettingsPage";
 
 // Keep in-flight chat turns alive while the signed-in user visits Settings.
@@ -33,6 +34,8 @@ export default function App() {
         <Route element={<ProtectedRoute />}>
           <Route element={<Workspace />}>
             <Route path="/chat" element={null} />
+            {["dashboard","transactions","plans","receipts"].map(path => <Route key={path} path={"/"+path} element={<FinancePage key={path} view={path}/>}/>)}
+            <Route path="/portfolio" element={<SettingsPage />} />
             <Route path="/settings" element={<SettingsPage />} />
           </Route>
         </Route>
