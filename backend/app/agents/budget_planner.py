@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import calendar
+import json
 import logging
 import re
 from datetime import date, timedelta
@@ -12,8 +12,13 @@ from uuid import UUID
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
+from app.agents.budget_math import _parse_labeled_amount, _currency_codes, _extract_balance_remainder
+from app.agents.periods import (
+    _expense_window, _is_month_comparison_request, _previous_calendar_months, _CURRENT_MONTH, _NAMED_MONTH, InvalidPeriod,
+)
 from app.agents.finance_context import extract_monthly_income
 from app.agents.text_utils import strip_specialist_observations
+from app.agents.account_tools import check_amounts, plan_context
 from app.agents.types import AgentName, AgentResult
 from app.config import settings
 from app.db.models import ChatMessage, ChatSession, MemoryChunk, Transaction
@@ -23,87 +28,6 @@ from app.ml.finmate import finalize_llm_reply, generate, llm_available
 from app.services.spending_insights import category_delta_vs_prior_month
 
 logger = logging.getLogger(__name__)
-
-_AMOUNT = r"((?:\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})*,\d{3}|\d+)(?:\.\d+)?)(?:\s*(k|m|thousands?|millions?|lakhs?|crores?)\b)?"
-def _parse_labeled_amount(message: str, labels: str) -> Decimal | None:
-    pattern = re.compile(
-        rf"\b(?:{labels})\b\s*(?:is|are|of|equals|:|=)?\s*"
-        rf"(?:(?:INR|Rs\.?|₹|USD|\$|EUR|€|GBP|£)\s*)?{_AMOUNT}(?!\d|,\d)",
-        re.I,
-    )
-    match = pattern.search(message)
-    if not match:
-        return None
-    amount = Decimal(match.group(1).replace(",", ""))
-    magnitude = (match.group(2) or "").lower()
-    multiplier = (
-        Decimal("1000") if magnitude in {"k", "thousand", "thousands"} else
-        Decimal("1000000") if magnitude in {"m", "million", "millions"} else
-        Decimal("100000") if magnitude in {"lakh", "lakhs"} else
-        Decimal("10000000") if magnitude in {"crore", "crores"} else
-        Decimal("1")
-    )
-    return amount * multiplier
-
-
-def _currency_codes(message: str) -> set[str]:
-    """Return normalized explicit currency markers present in an arithmetic request."""
-    markers = re.findall(r"\b(?:INR|USD|EUR|GBP|Rs\.?)\b|[₹$€£]", message, re.I)
-    aliases = {
-        "INR": "INR", "RS": "INR", "RS.": "INR", "₹": "INR",
-        "USD": "USD", "$": "USD",
-        "EUR": "EUR", "€": "EUR",
-        "GBP": "GBP", "£": "GBP",
-    }
-    return {aliases.get(marker.upper(), aliases.get(marker, marker.upper())) for marker in markers}
-
-
-def _extract_balance_remainder(message: str) -> tuple[Decimal, Decimal, dict[str, Decimal]] | None:
-    """Calculate explicitly itemized income-minus-expenses questions without an LLM."""
-    if not re.search(r"\b(remain(?:s|ing)?|left|surplus)\b", message, re.I):
-        return None
-
-    # Subtraction across currencies is undefined without an exchange-rate conversion.
-    if len(_currency_codes(message)) > 1:
-        return None
-
-    income = _parse_labeled_amount(message, r"(?:monthly\s+)?(?:income|salary)")
-    if income is None:
-        return None
-
-    expense_labels = {
-        "rent": r"rent",
-        "EMI": r"emi",
-        "groceries": r"groceries?",
-        "utilities": r"utilities?",
-        "food": r"food",
-        "insurance": r"insurance",
-        "loan payment": r"loan payments?",
-        "subscriptions": r"subscriptions?",
-        "transport": r"transport(?:ation)?",
-    }
-    expenses: dict[str, Decimal] = {}
-    for label, pattern in expense_labels.items():
-        amount = _parse_labeled_amount(message, pattern)
-        if amount is not None:
-            expenses[label] = amount
-
-    # Do not silently ignore an amount just because its label is outside the
-    # supported expense vocabulary (for example, a credit-card bill). Require each
-    # numeric amount in the request to map to income or one supported expense.
-    # This deliberately falls back on more ambiguous requests rather than reporting
-    # an overstated remainder. Unrelated numerals (such as a time horizon) can also
-    # trigger the fallback, which is safer than guessing.
-    amount_mentions = list(
-        re.finditer(rf"(?<![A-Za-z0-9,.]){_AMOUNT}(?!\d|,\d)", message, re.I)
-    )
-    if len(amount_mentions) > 1 + len(expenses):
-        return None
-    if not expenses:
-        return None
-    spent = sum(expenses.values(), Decimal("0"))
-    return income - spent, income, expenses
-
 
 _CATEGORY_ALIASES: dict[str, tuple[str, ...]] = {
     "food": (
@@ -410,74 +334,6 @@ def _format_amount(value: Decimal) -> str:
     return f"{value:,.2f}"
 
 
-_PRIOR_MONTH = re.compile(
-    r"\b(?:previous|prior|last|most recent)\s+(?:(?:full|complete)\s+)?(?:calendar\s+)?month\b", re.I
-)
-_CURRENT_MONTH = re.compile(r"\b(?:this|current)\s+(?:calendar\s+)?month\b|\bmonth to date\b", re.I)
-
-
-def _is_month_comparison_request(message: str) -> bool:
-    text = _original_user_request(message).casefold()
-    return bool(
-        re.search(r"\bmonth[- ]over[- ]month\b", text)
-        or (_PRIOR_MONTH.search(text) and _CURRENT_MONTH.search(text))
-        or (
-            re.search(r"\bcompare\b", text)
-            and re.search(
-                r"\b(?:previous|prior|last|most recent complete|complete)\b.{0,60}\bmonth\b",
-                text,
-            )
-            and re.search(
-                r"\b(?:month before|before it|two months|preceding month|prior month)\b",
-                text,
-            )
-        )
-    )
-
-
-_NAMED_MONTH = re.compile(
-    r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
-    r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+((?:19|20)\d{2})\b",
-    re.I,
-)
-
-
-def _expense_window(message: str, today: date) -> tuple[date, date, str]:
-    """Resolve an explicit calendar-month request or default to exactly 30 dates."""
-    text = message.casefold()
-    months = _NAMED_MONTH.findall(text)
-    if re.search(r"\b(?:all[- ]time|ever spent|since the beginning)\b", text):
-        return date.min, today, "all time"
-    if len(months) == 1:
-        name, year = months[0]
-        month = "jan feb mar apr may jun jul aug sep oct nov dec".split().index(name[:3]) + 1
-        start = date(int(year), month, 1)
-        end = start.replace(day=calendar.monthrange(start.year, start.month)[1])
-        return start, end, f"{start:%B %Y} ({start.isoformat()} to {end.isoformat()})"
-    if _PRIOR_MONTH.search(text) or re.search(r"\bmonth before (?:it|this)\b", text):
-        current_start = date(today.year, today.month, 1)
-        end = current_start - timedelta(days=1)
-        start = date(end.year, end.month, 1)
-        return start, end, f"previous calendar month ({start.isoformat()} to {end.isoformat()})"
-    if _CURRENT_MONTH.search(text):
-        start = date(today.year, today.month, 1)
-        return start, today, f"current calendar month ({start.isoformat()} to {today.isoformat()})"
-    start = today - timedelta(days=29)
-    return start, today, f"last 30 days ({start.isoformat()} to {today.isoformat()})"
-
-
-def _previous_calendar_months(today: date) -> tuple[tuple[date, date, str], tuple[date, date, str]]:
-    """Return (most recent complete month, month before that), both inclusive."""
-    this_month_start = date(today.year, today.month, 1)
-    newer_end = this_month_start - timedelta(days=1)
-    newer_start = date(newer_end.year, newer_end.month, 1)
-    older_end = newer_start - timedelta(days=1)
-    older_start = date(older_end.year, older_end.month, 1)
-    newer = (newer_start, newer_end, newer_start.strftime("%B %Y"))
-    older = (older_start, older_end, older_start.strftime("%B %Y"))
-    return newer, older
-
-
 def _aggregate_expenses(
     db: Session,
     user_id: UUID,
@@ -764,6 +620,11 @@ def _period_data_sufficiency_lines(
     ]
 
 
+def _chart(groups: dict[str, dict[str, Decimal]]) -> str:
+    return json.dumps([[code, category, str(amount)] for code, rows in groups.items()
+                       for category, amount in sorted(rows.items(), key=lambda pair: -pair[1])[:8]])
+
+
 def _format_expense_groups(groups: dict[str, dict[str, Decimal]]) -> tuple[list[str], dict[str, Decimal]]:
     lines: list[str] = []
     totals: dict[str, Decimal] = {}
@@ -891,7 +752,7 @@ def _deterministic_spending_report(
             reply="[AGENT: BUDGET]\n\n" + summary,
             planned_steps=["aggregate_expense_debits", "report_by_category"],
             metadata={
-                "source": "deterministic_spending_report", "period_start": start.isoformat(),
+                "source": "deterministic_spending_report", "breakdown": "true", "chart": _chart(groups), "period_start": start.isoformat(),
                 "period_end": end.isoformat(), "currency_groups": str(len(groups)),
             },
         )
@@ -1090,14 +951,21 @@ def run(
         )
 
     today = date.today()
-    start, end, period_label = _expense_window(request, today)
+    try:
+        start, end, period_label = _expense_window(request, today)
+    except InvalidPeriod as exc:
+        return AgentResult(AgentName.BUDGET_PLANNER, str(exc), metadata={"source": "date_clarification"})
     period = period_label.split(" (", 1)[0]
-    if period != "all time" and not _NAMED_MONTH.fullmatch(period):
+    if period.startswith(("last ", "current calendar", "previous calendar")) and period not in ("last week", "last year"):
         period = "the " + period
+    when = period if period in {"today", "yesterday", "last week", "this week", "last year", "this year"} else f"in {period}"
+    if re.match(r"\d{4}-", period):
+        when = ("from " if start != end else "on ") + period
     window_info = {
         "window_days": str((end - start).days + 1),
         "period_start": start.isoformat(),
         "period_end": end.isoformat(),
+        "period_label": period,
     }
 
     # Transaction summaries and month comparisons are deterministic SQL tasks.
@@ -1182,7 +1050,7 @@ def run(
         requested_category is None
         and asks_for_total
         and re.search(
-            r"\b(?:on|for)\s+(?!(?:the\s+)?(?:last|this|previous|current|prior|most recent|all[- ]time)\b)[a-z]",
+            r"\b(?:on|for)\s+(?!(?:the\s+)?(?:last|this|previous|current|prior|most recent|today|yesterday|past|all[- ]time)\b)[a-z]",
             _NAMED_MONTH.sub("", request), re.I,
         )
     ):
@@ -1223,7 +1091,7 @@ def run(
         if broad_food:
             requested_display = category_display.get("food", "Food")
         if not matching_rows:
-            prose = f"I couldn't find any recorded {requested_display} expenses in {period}." + receipt
+            prose = f"I couldn't find any recorded {requested_display} expenses {when}." + receipt
             reply = (
                 "[AGENT: BUDGET]\n\n"
                 f"{prose}\n\n"
@@ -1237,7 +1105,7 @@ def run(
                 metadata={
                     "source": "transaction_aggregate_no_match",
                     **window_info,
-                    "category": requested_category,
+                    "category": "food" if broad_food else requested_category,
                     "numeric_currency_groups": "0",
                 },
             )
@@ -1247,11 +1115,11 @@ def run(
             result_currency, total = totals[0]
             prose = (
                 f"You spent {result_currency} {_format_amount(total)} on {requested_display} "
-                f"in {period}, based on recorded debit transactions."
+                f"{when}, based on recorded debit transactions."
             )
         else:
             prose = (
-                f"Your {requested_display} spending in {period} is split by currency: "
+                f"Your {requested_display} spending {when} is split by currency: "
                 + "; ".join(f"{cur} {_format_amount(total)}" for cur, total in totals)
                 + ". These currencies are not combined."
             )
@@ -1274,8 +1142,9 @@ def run(
             metadata={
                 "source": "transaction_aggregate",
                 **window_info,
-                "category": requested_category,
+                "category": "food" if broad_food else requested_category,
                 "numeric_currency_groups": str(len(totals)),
+                "chart": json.dumps([[cur, requested_display, str(amount)] for cur, amount in totals]),
             },
         )
 
@@ -1286,12 +1155,12 @@ def run(
     ):
         groups = _aggregate_expenses(db, user_id, start, end)
         if not groups:
-            prose = f"I found no saved expenses in {period}, so I can't calculate your spending."
+            prose = f"I found no saved expenses {when}, so I can't calculate your spending."
         elif len(groups) == 1:
             code, categories = next(iter(groups.items()))
             prose = f"Your saved expenses total {code} {_format_amount(_currency_total(categories))} for {period}."
         else:
-            prose = f"Your spending in {period} is split by currency.\n" + "\n".join(
+            prose = f"Your spending {when} is split by currency.\n" + "\n".join(
                 f"Total recorded expenses in {code}: {_format_amount(_currency_total(categories))}"
                 for code, categories in sorted(groups.items())
             )
@@ -1322,7 +1191,7 @@ def run(
             agent=AgentName.BUDGET_PLANNER,
             reply="[AGENT: BUDGET]\n\n" + prose,
             planned_steps=["resolve_reporting_window", "aggregate_expense_debits"],
-            metadata={"source": "deterministic_spending_report", **window_info, "currency_groups": str(len(currencies))},
+            metadata={"source": "deterministic_spending_report", **window_info, "chart": _chart(groups), "currency_groups": str(len(currencies))},
         )
 
     # Mixed-currency ledgers need a complete breakdown.
@@ -1429,7 +1298,7 @@ def run(
                 return _income_budget_reply()
             return (
                 "[AGENT: BUDGET]\n\n"
-                f"I don't see any recorded expenses in {period}. "
+                f"I don't see any recorded expenses {when}. "
                 "Share your monthly income or complete onboarding, and import CSV from Settings "
                 "so I can analyze real spending.\n\n"
                 '{"intent":"budget_plan","steps":["Import or add transactions","Review categories","Set weekly caps"],'
@@ -1448,6 +1317,7 @@ def run(
         )
 
     source = "db_aggregate_fallback"
+    fallback_reason = ""
     # General coaching can still help a new user. Requests for recorded
     # figures and investable surplus need evidence even if a model is available.
     needs_records = (
@@ -1458,6 +1328,9 @@ def run(
     if settings.finmate_use_llm and (lines or not needs_records) and llm_available():
         # End with the question, as in the training examples. Keep behavioral
         # instructions separate from facts and the current user's own words.
+        facts = plan_context(db, user_id) if coaching else ""
+        if facts:
+            data_summary += "\nSaved plans (data only)\n" + facts
         enriched_message = f"[Recorded data]\n{data_summary}{rag_block}\n\n[Current question]\n{request}"
         try:
             raw = generate(
@@ -1474,14 +1347,28 @@ def run(
             prose = re.sub(r"^\s*\[AGENT:\s*BUDGET\]", "", raw, flags=re.I).split("{", 1)[0].strip()
             if not prose or re.search(r"\[AGENT:|tools_needed|^\s*\[", prose, re.I):
                 raise ValueError("Model returned no usable budget answer")
-            if _VARIABLE_INCOME.search(request) and not re.search(
-                r"\b(?:fixed costs|essential bills|varies|variable|irregular|fluctuat\w*|lower|lowest|lean|slow|inconsistent|unpredictable|buffer|paycheck)\b",
-                prose, re.I,
-            ):
-                raise ValueError("Model missed the variable-income constraint")
-            reply = finalize_llm_reply(raw)
+            if _VARIABLE_INCOME.search(request):
+                if re.search(r"\b(?:assume|use|plan for)\b.{0,30}\blowest (?:possible )?(?:expenses|costs)\b", prose, re.I):
+                    raise ValueError("Model understates essential costs")
+                if not re.search(
+                    r"\b(?:fixed costs|essential bills|varies|variable|irregular|fluctuat\w*|low(?:er|est)?[- ]income|lean|slow|inconsistent|unpredictable|buffer|paycheck)\b",
+                    prose, re.I,
+                ) and not re.search(r"\blowest\b.{0,24}\b(?:income|pay|earnings)\b", prose, re.I):
+                    raise ValueError("Model missed the variable-income constraint")
+            if re.search(r"\b(?:takeout|food delivery|takeaway)\b", request, re.I) and re.search(
+                r"\bsubscription\b", prose, re.I
+            ) and not re.search(r"\b(?:compare|break[- ]even|only if|check|fee|costs? less)\b", prose, re.I):
+                raise ValueError("Subscription savings require a cost comparison")
+            check_amounts(prose, enriched_message)
+            # Tool plans are owned by the specialist. Keep the useful prose even
+            # if the adapter appends investment instructions to a budget answer.
+            reply = finalize_llm_reply("[AGENT: BUDGET]\n\n" + prose + "\n\n" + json.dumps({
+                "intent": "budget_plan", "steps": ["Review supplied facts", "Explain budget options"],
+                "tools_needed": ["list_transactions"] if lines else [], "notes": "",
+            }))
             source = "llm_with_db_context"
         except Exception as exc:
+            fallback_reason = type(exc).__name__
             logger.warning("Budget generation unavailable (%s), using recorded data", type(exc).__name__)
             reply = _db_reply()
     else:
@@ -1493,6 +1380,8 @@ def run(
         "categories_found": str(len(by_cat)),
         "source": source,
     }
+    if fallback_reason:
+        agent_meta["fallback_reason"] = fallback_reason
     if income is not None:
         agent_meta["income_detected"] = f"{income:,.2f} {budget_currency}"
 

@@ -1,0 +1,70 @@
+"""Per-request progress. Direct API and CLI callers need no queue."""
+import re
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from threading import Event, Lock
+from uuid import UUID, uuid4
+
+
+@dataclass
+class Job:
+    owner: UUID
+    request: object
+    id: UUID = field(default_factory=uuid4)
+    stage: str = "Queued"
+    draft: str = ""
+    result: object = None
+    error: str = ""
+    finished: float = 0
+    cancelled: Event = field(default_factory=Event)
+    lock: Lock = field(default_factory=Lock)
+    committed: bool = False
+
+
+current_job: ContextVar[Job | None] = ContextVar("current_job", default=None)
+
+
+def checkpoint(stage):
+    job = current_job.get()
+    if job:
+        if job.cancelled.is_set():
+            raise InterruptedError()
+        job.stage = stage
+        job.draft = ""
+
+
+def commit_reply(db):
+    job = current_job.get()
+    if not job:
+        db.commit()
+        return
+    with job.lock:
+        checkpoint("Saving reply")
+        db.commit()
+        job.committed = True
+
+
+def generation_options(tokenizer, *, selector=False):
+    job = current_job.get()
+    if not job:
+        return {}
+    from transformers import StoppingCriteriaList, TextStreamer
+
+    checkpoint("Choosing account data" if selector else "Writing draft")
+
+    class Preview(TextStreamer):
+        def on_finalized_text(self, text, stream_end=False):
+            if not hasattr(self, "buffer"):
+                self.buffer = ""
+            self.buffer += text
+            prose = re.sub(r"^\s*\[AGENT:[^\]]*\]", "", self.buffer).strip()
+            if not prose.startswith("["):
+                job.draft = prose.partition("{")[0].strip()[:3500]
+
+    def cancelled(input_ids, scores, **kwargs):
+        return job.cancelled.is_set()
+
+    options = {"stopping_criteria": StoppingCriteriaList([cancelled])}
+    if not selector:
+        options["streamer"] = Preview(tokenizer, skip_prompt=True, skip_special_tokens=True)
+    return options

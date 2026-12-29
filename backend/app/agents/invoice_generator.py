@@ -12,7 +12,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.agents.budget_planner import _expense_window
+from app.agents.periods import _expense_window, InvalidPeriod
 from app.agents.text_utils import strip_specialist_observations
 from app.agents.types import AgentName, AgentResult
 from app.db.models import MemoryChunk, Transaction
@@ -730,7 +730,10 @@ def run(
     wants_expense_invoice = _wants_expense_invoice(request)
     invoice_from_transactions = False
     if invoice is None and wants_expense_invoice:
-        invoice = _expense_invoice_from_transactions(db, user_id, request_text)
+        try:
+            invoice = _expense_invoice_from_transactions(db, user_id, request_text)
+        except InvalidPeriod as exc:
+            return AgentResult(AgentName.INVOICE_GENERATOR, str(exc), metadata={"source": "invalid_period"})
         invoice_from_transactions = invoice is not None
 
     rag_block = ""

@@ -267,7 +267,7 @@ def _parse_finmate_dict(blob: str) -> dict | None:
         if isinstance(d, dict):
             return d
     except json.JSONDecodeError:
-        logger.debug("finmate json parse failed; regex fallback. snippet=%r", candidate[:160])
+        logger.debug("finmate json parse failed; using regex fallback")
     fb = _regex_fallback_finmate_dict(raw_inner)
     return fb
 
@@ -490,6 +490,7 @@ def generate(
     json_tools_fallback: list[str] | None = None,
     max_new_tokens: int | None = None,
     current_request: str | None = None,
+    selector: bool = False,
 ) -> str:
     if _CASH_EMERGENCY.search(current_request if current_request is not None else user_message):
         return (
@@ -511,6 +512,10 @@ def generate(
 
     prompt_prepare_started = time.perf_counter()
     system_text = SYSTEM + (system_extra or "")
+    if selector:
+        system_text = ("Choose one read-only tool for this request. Return just one word. "
+                       "bills for upcoming recurring payments, goals for savings goal progress, "
+                       "limits for category budget usage, worth for assets minus debts, none if unclear.")
     if getattr(tokenizer, "chat_template", None):
         messages = [
             {"role": "system", "content": system_text},
@@ -539,10 +544,12 @@ def generate(
     prompt_prepare_seconds = time.perf_counter() - prompt_prepare_started
     prompt_tokens = int(inputs["input_ids"].shape[1])
 
+    from app.generation import generation_options
     generation_started = time.perf_counter()
     with torch.no_grad():
         outputs = model.generate(
             **inputs,
+            **generation_options(tokenizer, selector=selector),
             max_new_tokens=min(
                 max_new_tokens if max_new_tokens is not None else settings.finmate_max_new_tokens,
                 512,
@@ -560,6 +567,8 @@ def generate(
     decode_seconds = time.perf_counter() - decode_started
 
     postprocess_started = time.perf_counter()
+    if selector:
+        return response.strip()
     result = _postprocess(response, tools_fallback=json_tools_fallback)
     postprocess_seconds = time.perf_counter() - postprocess_started
 
@@ -582,3 +591,11 @@ def generate(
 def clear_model_cache() -> None:
     with _model_lock:
         _cached_model.cache_clear()
+
+def model_version() -> str:
+    try:
+        directory = _find_adapter_dir(_resolve_lora_root())
+        weights = next(directory.glob("adapter_model.*"))
+        return f"{Path(_read_base_model_name(directory)).name}@{int(weights.stat().st_mtime)}"
+    except (OSError, StopIteration):
+        return "unavailable"

@@ -8,6 +8,7 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from app.agents import budget_planner, invoice_generator, investment_analyser
+from app.agents.account_tools import account_answer
 from app.agents.confidence import calculate_confidence
 from app.agents.agentic_orchestrator import run_agentic_turn
 from app.agents.intent import classify_agent, has_explicit_domain_signal
@@ -62,6 +63,11 @@ def run_turn(
         if "confidence" not in result.metadata:
             result.metadata.update(calculate_confidence([result], rag_context=rag_context))
         return result
+
+    if chosen in (None, AgentName.BUDGET_PLANNER):
+        account = account_answer(db, user_id, user_message)
+        if account:
+            return _finalize(account)
 
     # Explicit saved-profile questions are answered only from retrieved context.
     # Missing facts are stated as missing instead of sending an invitation to guess
